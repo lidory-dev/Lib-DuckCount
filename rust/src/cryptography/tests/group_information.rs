@@ -9,6 +9,10 @@ mod tests {
     };
     use crate::cryptography::mls::one_time_expense;
     use crate::cryptography::mls::sign_content::{self, labelled};
+    use crate::cryptography::tests::to_hex;
+
+    /// The owner the known answers below are signed as.
+    const SIGNER_UUID: &str = "01234567-89ab-4cde-8f01-23456789abcd";
 
     struct Owner {
         uuid: String,
@@ -70,6 +74,38 @@ mod tests {
         let signature = alice.sign(&information);
 
         assert!(alice.verifies(&information, &signature));
+    }
+
+    /// Pins the bytes a version is signed over: its label, then the owner's
+    /// UUID and every field in order, as MLS encodes them. Changing any of it
+    /// leaves every version signed so far failing to verify.
+    #[test]
+    fn test_a_version_is_signed_over_known_bytes() {
+        assert_eq!(group_information::LABEL, b"DuckCount 1.0 GroupInformation");
+
+        let signed = labelled(group_information::LABEL, SIGNER_UUID, &information()).unwrap();
+
+        assert_eq!(
+            to_hex(&signed),
+            concat!(
+                "1e4475636b436f756e7420312e302047726f7570496e666f726d6174696f6e40",
+                "a12430313233343536372d383961622d346364652d386630312d323334353637",
+                "3839616263642430623466316130652d356333642d386532612d396636312d37",
+                "643263346238613165303500000000000000030b4c6973626f6e20747269701d",
+                "466c69676874732c2074686520666c617420616e642064696e6e657273243665",
+                "3066346332612d386231642d346633652d613563372d32643962316538663061",
+                "3634",
+            )
+        );
+
+        let (secret_key, public_key) = generate_signature_key_pair().unwrap();
+        let signature = sign(&secret_key, SIGNER_UUID, information()).unwrap();
+
+        assert!(sign_content::verifies(
+            public_key.to_vec(),
+            &signature,
+            &signed
+        ));
     }
 
     #[test]

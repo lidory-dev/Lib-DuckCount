@@ -5,9 +5,15 @@ mod tests {
 
     use crate::cryptography::mls::config::generate_signature_key_pair;
     use crate::cryptography::mls::one_time_expense::{
-        OneTimeExpenseBeneficiary, OneTimeExpenseManifest, OneTimeExpenseSettledMark, SealedValue,
-        sign, sign_settled_mark, verify_one_time_expense, verify_one_time_expense_settled_mark,
+        self, OneTimeExpenseBeneficiary, OneTimeExpenseManifest, OneTimeExpenseSettledMark,
+        SealedValue, sign, sign_settled_mark, verify_one_time_expense,
+        verify_one_time_expense_settled_mark,
     };
+    use crate::cryptography::mls::sign_content::{self, labelled};
+    use crate::cryptography::tests::to_hex;
+
+    /// The creditor the known answers below are signed as.
+    const SIGNER_UUID: &str = "01234567-89ab-4cde-8f01-23456789abcd";
 
     struct Creditor {
         uuid: String,
@@ -80,6 +86,57 @@ mod tests {
         let signature = alice.sign(&manifest);
 
         assert!(alice.verifies(&manifest, &signature));
+    }
+
+    /// Pins the bytes a version is signed over: its label, then the
+    /// creditor's UUID and every sealed field in order, as MLS encodes them,
+    /// the beneficiaries in UUID order whatever order they come in. Changing
+    /// any of it leaves every version signed so far failing to verify.
+    #[test]
+    fn test_a_version_is_signed_over_known_bytes() {
+        assert_eq!(one_time_expense::LABEL, b"DuckCount 1.0 OneTimeExpense");
+
+        let signed = labelled(one_time_expense::LABEL, SIGNER_UUID, &manifest()).unwrap();
+
+        assert_eq!(
+            to_hex(&signed),
+            concat!(
+                "1c4475636b436f756e7420312e30204f6e6554696d65457870656e7365428a24",
+                "30313233343536372d383961622d346364652d386630312d3233343536373839",
+                "6162636400000000000000030b7469746c65206e6f6e6365107469746c652063",
+                "697068657274657874116465736372697074696f6e206e6f6e63651664657363",
+                "72697074696f6e20636970686572746578740c616d6f756e74206e6f6e636511",
+                "616d6f756e7420636970686572746578740e63757272656e6379206e6f6e6365",
+                "1363757272656e637920636970686572746578740f74696d657374616d70206e",
+                "6f6e63651474696d657374616d70206369706865727465787441ae03626f620f",
+                "626f62207368617265206e6f6e636514626f6220736861726520636970686572",
+                "7465787418626f622069735f73686172655f6669786564206e6f6e63651d626f",
+                "622069735f73686172655f666978656420636970686572746578741a626f6220",
+                "73686172655f70657263656e74616765206e6f6e63651f626f62207368617265",
+                "5f70657263656e74616765206369706865727465787416626f62207368617265",
+                "5f776569676874206e6f6e63651b626f622073686172655f7765696768742063",
+                "697068657274657874056361726f6c116361726f6c207368617265206e6f6e63",
+                "65166361726f6c20736861726520636970686572746578741a6361726f6c2069",
+                "735f73686172655f6669786564206e6f6e63651f6361726f6c2069735f736861",
+                "72655f666978656420636970686572746578741c6361726f6c2073686172655f",
+                "70657263656e74616765206e6f6e6365216361726f6c2073686172655f706572",
+                "63656e746167652063697068657274657874186361726f6c2073686172655f77",
+                "6569676874206e6f6e63651d6361726f6c2073686172655f7765696768742063",
+                "697068657274657874",
+            )
+        );
+
+        let mut unsorted = manifest();
+        unsorted.beneficiaries.reverse();
+
+        let (secret_key, public_key) = generate_signature_key_pair().unwrap();
+        let signature = sign(&secret_key, SIGNER_UUID, unsorted).unwrap();
+
+        assert!(sign_content::verifies(
+            public_key.to_vec(),
+            &signature,
+            &signed
+        ));
     }
 
     #[test]
@@ -223,6 +280,44 @@ mod tests {
         let mark = settled_mark();
 
         assert!(alice.verifies_mark(&mark, &alice.sign_mark(&mark)));
+    }
+
+    /// Pins the bytes a settled mark is signed over: its label, then the
+    /// creditor's UUID and every field in order, as MLS encodes them.
+    /// Changing any of it leaves every mark signed so far failing to verify.
+    #[test]
+    fn test_a_settled_mark_is_signed_over_known_bytes() {
+        assert_eq!(
+            one_time_expense::SETTLED_MARK_LABEL,
+            b"DuckCount 1.0 OneTimeExpenseSettledMark"
+        );
+
+        let mark = OneTimeExpenseSettledMark {
+            expense_uuid: "8d1e5823-c00c-83b7-8212-500089e3b975".to_string(),
+            marked_at: 1_760_400_000_000,
+            is_settled: true,
+        };
+
+        let signed = labelled(one_time_expense::SETTLED_MARK_LABEL, SIGNER_UUID, &mark).unwrap();
+
+        assert_eq!(
+            to_hex(&signed),
+            concat!(
+                "274475636b436f756e7420312e30204f6e6554696d65457870656e7365536574",
+                "746c65644d61726b40532430313233343536372d383961622d346364652d3866",
+                "30312d3233343536373839616263642438643165353832332d633030632d3833",
+                "62372d383231322d35303030383965336239373500000199e004440001",
+            )
+        );
+
+        let (secret_key, public_key) = generate_signature_key_pair().unwrap();
+        let signature = sign_settled_mark(&secret_key, SIGNER_UUID, mark).unwrap();
+
+        assert!(sign_content::verifies(
+            public_key.to_vec(),
+            &signature,
+            &signed
+        ));
     }
 
     #[test]

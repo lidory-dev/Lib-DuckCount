@@ -13,3 +13,18 @@ mod password;
 mod profile;
 mod username;
 mod wire_sizes;
+
+/// `bytes` in lowercase hexadecimal, the form known answers are pinned in.
+#[cfg(test)]
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The bytes `digits`, lowercase hexadecimal, spell.
+#[cfg(test)]
+fn from_hex(digits: &str) -> Vec<u8> {
+    (0..digits.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&digits[index..index + 2], 16).unwrap())
+        .collect()
+}

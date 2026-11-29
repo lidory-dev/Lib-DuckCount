@@ -20,6 +20,10 @@ mod tests {
         self, OneTimeExpenseManifest, OneTimeExpenseSettledMark, SealedValue,
     };
     use crate::cryptography::mls::sign_content::{self, labelled};
+    use crate::cryptography::tests::to_hex;
+
+    /// The author the known answers below are signed as.
+    const SIGNER_UUID: &str = "01234567-89ab-4cde-8f01-23456789abcd";
 
     const BOB: &str = "3c9a7d41-2e6b-4f08-9a15-c47e0b2d8f63";
     const CAROL: &str = "7f2e9b04-6d1a-4c53-8e27-0a9c5b3d1f48";
@@ -261,6 +265,61 @@ mod tests {
         let signature = alice.sign(&version);
 
         assert!(alice.verifies(&version, &signature));
+    }
+
+    /// Pins the bytes a version is signed over: its label, then the author's
+    /// UUID and every field in order, as MLS encodes them, the beneficiaries
+    /// in UUID order whatever order they come in. Changing any of it leaves
+    /// every version signed so far failing to verify.
+    #[test]
+    fn test_a_version_is_signed_over_known_bytes() {
+        assert_eq!(group_expense::LABEL, b"DuckCount 1.0 GroupExpense");
+
+        let version = GroupExpenseVersion {
+            beneficiaries: vec![
+                GroupExpenseBeneficiary {
+                    share_percentage: Some("33.33".to_string()),
+                    ..beneficiary(BOB, "30.00", true)
+                },
+                GroupExpenseBeneficiary {
+                    share_weight: Some("2".to_string()),
+                    ..beneficiary(CAROL, "60.00", false)
+                },
+            ],
+            ..version()
+        };
+
+        let signed = labelled(group_expense::LABEL, SIGNER_UUID, &version).unwrap();
+
+        assert_eq!(
+            to_hex(&signed),
+            concat!(
+                "1a4475636b436f756e7420312e302047726f7570457870656e7365414b243031",
+                "3233343536372d383961622d346364652d386630312d32333435363738396162",
+                "63642430623466316130652d356333642d386532612d396636312d3764326334",
+                "623861316530352438643165353832332d633030632d383362372d383231322d",
+                "35303030383965336239373500000000000000031544696e6e65722061742074",
+                "686520686172626f757216466973682c2077696e6520616e6420746865207469",
+                "700539302e303014323032362d31302d33305431393a34353a30305a24336339",
+                "61376434312d326536622d346630382d396131352d6334376530623264386636",
+                "3340642433633961376434312d326536622d346630382d396131352d63343765",
+                "30623264386636330533302e303001010533332e333300243766326539623034",
+                "2d366431612d346335332d386532372d3061396335623364316634380536302e",
+                "3030000001013200",
+            )
+        );
+
+        let mut unsorted = version;
+        unsorted.beneficiaries.reverse();
+
+        let (secret_key, public_key) = generate_signature_key_pair().unwrap();
+        let signature = sign(&secret_key, SIGNER_UUID, unsorted).unwrap();
+
+        assert!(sign_content::verifies(
+            public_key.to_vec(),
+            &signature,
+            &signed
+        ));
     }
 
     /// A version is signed over what it opens to and not over the bytes it is
@@ -809,6 +868,39 @@ mod tests {
         for flag in [deletion(), restoring()] {
             assert!(alice.verifies_deletion(&flag, &version(), &alice.sign_deletion(&flag)));
         }
+    }
+
+    /// Pins the bytes a deletion flag is signed over: its label, then the
+    /// author's UUID and every field in order, as MLS encodes them. Changing
+    /// any of it leaves every flag signed so far failing to verify.
+    #[test]
+    fn test_a_deletion_flag_is_signed_over_known_bytes() {
+        assert_eq!(
+            group_expense::DELETION_LABEL,
+            b"DuckCount 1.0 GroupExpenseDeletion"
+        );
+
+        let signed = labelled(group_expense::DELETION_LABEL, SIGNER_UUID, &deletion()).unwrap();
+
+        assert_eq!(
+            to_hex(&signed),
+            concat!(
+                "224475636b436f756e7420312e302047726f7570457870656e736544656c6574",
+                "696f6e40782430313233343536372d383961622d346364652d386630312d3233",
+                "343536373839616263642430623466316130652d356333642d386532612d3966",
+                "36312d3764326334623861316530352438643165353832332d633030632d3833",
+                "62372d383231322d353030303839653362393735000000000000000101",
+            )
+        );
+
+        let (secret_key, public_key) = generate_signature_key_pair().unwrap();
+        let signature = sign_deletion(&secret_key, SIGNER_UUID, deletion()).unwrap();
+
+        assert!(sign_content::verifies(
+            public_key.to_vec(),
+            &signature,
+            &signed
+        ));
     }
 
     /// Deleting and restoring are no edit: an expense that has had all its

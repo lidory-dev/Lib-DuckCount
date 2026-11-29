@@ -3,11 +3,15 @@ mod tests {
     use std::collections::HashMap;
     use std::convert::Infallible;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
+    use aes_gcm::aead::{Aead, Payload};
+    use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+    use argon2::{Algorithm, Argon2, Params, Version};
     use mls_rs::client_builder::{MlsConfig, PaddingMode};
-    use mls_rs::extension::MlsExtension;
     use mls_rs::extension::built_in::RatchetTreeExt;
     use mls_rs::extension::recommended::LastResortKeyPackageExt;
+    use mls_rs::extension::{ExtensionType, MlsExtension};
     use mls_rs::group::ContentType;
     use mls_rs::identity::basic::{BasicCredential, BasicIdentityProvider};
     use mls_rs::identity::{CredentialType, SigningIdentity};
@@ -27,29 +31,41 @@ mod tests {
     use zeroize::Zeroizing;
 
     use crate::cryptography::mls::client::MlsClient;
-    use crate::cryptography::mls::config::{KEY_PACKAGE_LIFETIME, mls_rules};
+    use crate::cryptography::mls::config::{
+        KEY_PACKAGE_LIFETIME, KEY_PACKAGE_RETENTION_AFTER_EXPIRY, mls_rules,
+    };
     use crate::cryptography::mls::group::MlsGroup;
     use crate::cryptography::mls::group_expense::{
-        GroupExpenseBeneficiary, GroupExpenseDeletion, GroupExpenseVersion, verify_group_expense,
-        verify_group_expense_deletion,
+        self, GroupExpenseBeneficiary, GroupExpenseDeletion, GroupExpenseVersion,
+        verify_group_expense, verify_group_expense_deletion,
     };
     use crate::cryptography::mls::group_id::{
-        CHANNEL_NONCE_EXTENSION, channel_group_id, server_group_id,
+        CHANNEL_NONCE_EXTENSION, channel_group_id, new_mls_group_id, server_group_id,
     };
-    use crate::cryptography::mls::group_information::{GroupInformation, verify_group_information};
+    use crate::cryptography::mls::group_information::{
+        self, GroupInformation, verify_group_information,
+    };
     use crate::cryptography::mls::identity::fingerprint::safety_number;
-    use crate::cryptography::mls::one_time_expense::{
-        OneTimeExpenseManifest, SealedValue, verify_one_time_expense,
+    use crate::cryptography::mls::invitation::{
+        WELCOME_PAYLOAD_EXTENSION, welcome_payload_extensions,
     };
+    use crate::cryptography::mls::key_package::generate_key_packages::MAX_ONE_TIME_KEY_PACKAGES_PER_PUBLICATION;
+    use crate::cryptography::mls::one_time_expense::{
+        self, OneTimeExpenseBeneficiary, OneTimeExpenseManifest, OneTimeExpenseSettledMark,
+        SealedValue, verify_one_time_expense, verify_one_time_expense_settled_mark,
+    };
+    use crate::cryptography::mls::sign_content::{self, labelled};
     use crate::cryptography::mls::storage::group_state::{
         max_group_state_len, max_group_state_len_at_rest, max_group_state_len_at_rest_in_tests,
         max_group_state_len_in_tests, with_limits_outside_tests,
     };
+    use crate::cryptography::mls::storage::sealed_record::SealingKey;
     use crate::cryptography::mls::storage::{MlsNamespace, MlsStore, MlsStoreError};
     use crate::cryptography::mls::types::{
         CommitPolicy, GroupRejoin, InviteeKeyPackage, ProcessedMessage, VouchedMember,
     };
     use crate::cryptography::mls::{CIPHER_SUITE, MAX_GROUP_MEMBERS, MlsError, max_group_members};
+    use crate::cryptography::tests::{from_hex, to_hex};
 
     const SECRET: &[u8] = b"&eHml-C_AFyWdylXLd50";
 
@@ -2581,6 +2597,112 @@ mod tests {
             .collect()
     }
 
+    /// Pins the ids groups are derived and stored under: SHA3-256 of the
+    /// domain then the UUID's text, or then the nonce. Changing either leaves
+    /// every group stored so far under an id nothing derives any more.
+    #[test]
+    fn test_group_ids_are_derived_as_known() {
+        assert_eq!(
+            to_hex(&server_group_id("01234567-89ab-4cde-8f01-23456789abcd")),
+            "20c344e856c124b70a039fcf7fe0ab1ad8c0056af8b1df0ce42dbe1869cedf64"
+        );
+
+        assert_eq!(
+            to_hex(&channel_group_id(&(0u8..32).collect::<Vec<_>>())),
+            "5583c4314d269c78b4ef396854e32fca0bc61ed4716e93667ba462aa16cf5a34"
+        );
+    }
+
+    /// Pins the GroupInfo extensions a Welcome carries a channel's nonce and
+    /// the host's payload in, which joiners look up by type.
+    #[test]
+    fn test_a_welcome_s_extensions_are_of_known_types() {
+        assert_eq!(CHANNEL_NONCE_EXTENSION, ExtensionType::new(0xF0DD));
+        assert_eq!(WELCOME_PAYLOAD_EXTENSION, ExtensionType::new(0xF0DC));
+
+        assert_eq!(
+            welcome_payload_extensions(Some(b"p".to_vec())).to_vec(),
+            [Extension::new(ExtensionType::new(0xF0DC), b"p".to_vec())]
+        );
+        assert!(welcome_payload_extensions(None).is_empty());
+    }
+
+    #[test]
+    fn test_a_new_group_s_id_is_derived_from_its_uuid_or_from_the_nonce_its_welcome_carries() {
+        let group_uuid = new_group_uuid();
+
+        let (group_id, extensions) = new_mls_group_id(Some(&group_uuid));
+
+        assert_eq!(group_id, server_group_id(&group_uuid));
+        assert!(extensions.is_empty());
+
+        let (group_id, extensions) = new_mls_group_id(None);
+
+        let [nonce] = extensions.as_slice() else {
+            panic!("a channel's Welcome carries its nonce alone");
+        };
+
+        assert_eq!(nonce.extension_type, ExtensionType::new(0xF0DD));
+        assert_eq!(nonce.extension_data.len(), 32);
+        assert_eq!(group_id, channel_group_id(&nonce.extension_data));
+    }
+
+    /// Pins the order a channel's Welcome carries its GroupInfo extensions
+    /// in, as they are signed: the nonce, then the payload, then the tree
+    /// mls-rs adds.
+    #[test]
+    fn test_a_channel_s_welcome_carries_its_nonce_then_its_payload() {
+        let alice = TestUser::new();
+
+        let joiner_uuid = Uuid::new_v4().to_string();
+        let joiner = plain_client(joiner_uuid.clone());
+
+        let key_package = joiner
+            .generate_key_package_message(ExtensionList::default(), ExtensionList::default(), None)
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+
+        let creation = alice
+            .client
+            .create_group(
+                None,
+                vec![InviteeKeyPackage {
+                    user_uuid: joiner_uuid,
+                    key_package,
+                }],
+                Some(b"payload".to_vec()),
+            )
+            .unwrap();
+
+        let (_, joined) = joiner
+            .join_group(
+                None,
+                &MlsMessage::from_bytes(&creation.welcome).unwrap(),
+                None,
+            )
+            .unwrap();
+
+        let extensions = joined.group_info_extensions;
+
+        assert_eq!(
+            extensions
+                .iter()
+                .map(|extension| extension.extension_type)
+                .collect::<Vec<_>>(),
+            [
+                ExtensionType::new(0xF0DD),
+                ExtensionType::new(0xF0DC),
+                ExtensionType::RATCHET_TREE,
+            ]
+        );
+        assert_eq!(
+            creation.mls_group_id,
+            channel_group_id(&extensions[0].extension_data)
+        );
+        assert_eq!(extensions[1].extension_data, b"payload");
+    }
+
     #[test]
     fn test_a_welcome_to_a_group_id_not_derived_is_refused_before_anything_is_stored() {
         // MLS leaves the id to whoever creates the group. One this library did
@@ -4419,6 +4541,286 @@ mod tests {
         ));
     }
 
+    /// The user the known signatures below are made as.
+    const SIGNER_UUID: &str = "01234567-89ab-4cde-8f01-23456789abcd";
+
+    /// The private key of the first test vector of RFC 8032, as mls-rs holds
+    /// an Ed25519 one: the seed, then the public key.
+    const SIGNATURE_PRIVATE_KEY: &str = concat!(
+        "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    );
+
+    const SIGNATURE_PUBLIC_KEY: &str =
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+
+    /// The client of [`SIGNER_UUID`], restored over `store` with the key pair
+    /// above.
+    ///
+    /// Ed25519 signs the same bytes the same way every time, so what it signs
+    /// is pinned by the signature: any change to a label, to what is signed or
+    /// to how it is encoded changes it.
+    fn known_signer(store: Arc<TestStore>) -> MlsClient {
+        MlsClient::restore(
+            SIGNER_UUID.to_string(),
+            SECRET.to_vec(),
+            store,
+            from_hex(SIGNATURE_PRIVATE_KEY),
+            from_hex(SIGNATURE_PUBLIC_KEY),
+        )
+        .unwrap()
+    }
+
+    /// `signed`, signed as [`known_signer`] signs it, but under `label`.
+    fn signed_under(label: &[u8], signed: &impl mls_rs_codec::MlsEncode) -> Vec<u8> {
+        sign_content::sign(
+            &SignatureSecretKey::from(from_hex(SIGNATURE_PRIVATE_KEY)),
+            &labelled(label, SIGNER_UUID, signed).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn known_sealed(field: &str) -> SealedValue {
+        SealedValue {
+            nonce: format!("{field} nonce").into_bytes(),
+            ciphertext: format!("{field} ciphertext").into_bytes(),
+        }
+    }
+
+    /// A one-time expense of two beneficiaries, listed in UUID order.
+    fn known_manifest() -> OneTimeExpenseManifest {
+        let beneficiary = |user_uuid: &str| OneTimeExpenseBeneficiary {
+            user_uuid: user_uuid.to_string(),
+            share: known_sealed("share"),
+            is_share_fixed: known_sealed("is_share_fixed"),
+            share_percentage: known_sealed("share_percentage"),
+            share_weight: known_sealed("share_weight"),
+        };
+
+        OneTimeExpenseManifest {
+            revision: 3,
+            title: known_sealed("title"),
+            description: known_sealed("description"),
+            amount: known_sealed("amount"),
+            currency: known_sealed("currency"),
+            timestamp: known_sealed("timestamp"),
+            beneficiaries: vec![
+                beneficiary("3c9a7d41-2e6b-4f08-9a15-c47e0b2d8f63"),
+                beneficiary("7f2e9b04-6d1a-4c53-8e27-0a9c5b3d1f48"),
+            ],
+        }
+    }
+
+    /// A group expense of two beneficiaries, listed in UUID order, one share
+    /// set as a percentage and the other as parts.
+    fn known_version() -> GroupExpenseVersion {
+        GroupExpenseVersion {
+            group_uuid: "0b4f1a0e-5c3d-8e2a-9f61-7d2c4b8a1e05".to_string(),
+            expense_uuid: "8d1e5823-c00c-83b7-8212-500089e3b975".to_string(),
+            revision: 3,
+            title: "Dinner at the harbour".to_string(),
+            description: "Fish, wine and the tip".to_string(),
+            amount: "90.00".to_string(),
+            timestamp: "2026-10-30T19:45:00Z".to_string(),
+            creditor_uuid: "3c9a7d41-2e6b-4f08-9a15-c47e0b2d8f63".to_string(),
+            beneficiaries: vec![
+                GroupExpenseBeneficiary {
+                    user_uuid: "3c9a7d41-2e6b-4f08-9a15-c47e0b2d8f63".to_string(),
+                    share: "30.00".to_string(),
+                    is_share_fixed: true,
+                    share_percentage: Some("33.33".to_string()),
+                    share_weight: None,
+                },
+                GroupExpenseBeneficiary {
+                    user_uuid: "7f2e9b04-6d1a-4c53-8e27-0a9c5b3d1f48".to_string(),
+                    share: "60.00".to_string(),
+                    is_share_fixed: false,
+                    share_percentage: None,
+                    share_weight: Some("2".to_string()),
+                },
+            ],
+            is_settlement: false,
+        }
+    }
+
+    fn known_deletion() -> GroupExpenseDeletion {
+        GroupExpenseDeletion {
+            group_uuid: "0b4f1a0e-5c3d-8e2a-9f61-7d2c4b8a1e05".to_string(),
+            expense_uuid: "8d1e5823-c00c-83b7-8212-500089e3b975".to_string(),
+            deletion_revision: 1,
+            is_deleted: true,
+        }
+    }
+
+    #[test]
+    fn test_a_client_signs_a_one_time_expense_as_known() {
+        let manifest = known_manifest();
+
+        let mut unsorted = manifest.clone();
+        unsorted.beneficiaries.reverse();
+
+        let signature = known_signer(TestStore::new())
+            .sign_one_time_expense(unsorted)
+            .unwrap();
+
+        assert_eq!(
+            to_hex(&signature),
+            concat!(
+                "e4d499e2169c13ab1b5426716985fbbbd4eae1eae1daad2f827b5d61cd1ff351",
+                "e618d80bcfed1371ddefd2abe9946206ef7c35fbdb32f67e8cab0dfc7cfae60e",
+            )
+        );
+
+        let verifies = |signature| {
+            verify_one_time_expense(
+                SIGNER_UUID.to_string(),
+                from_hex(SIGNATURE_PUBLIC_KEY),
+                manifest.clone(),
+                signature,
+            )
+        };
+
+        assert!(verifies(signature));
+        assert!(!verifies(signed_under(
+            one_time_expense::SETTLED_MARK_LABEL,
+            &manifest
+        )));
+    }
+
+    #[test]
+    fn test_a_client_signs_a_settled_mark_as_known() {
+        let mark = OneTimeExpenseSettledMark {
+            expense_uuid: "8d1e5823-c00c-83b7-8212-500089e3b975".to_string(),
+            marked_at: 1_760_400_000_000,
+            is_settled: true,
+        };
+
+        let signature = known_signer(TestStore::new())
+            .sign_one_time_expense_settled_mark(mark.clone())
+            .unwrap();
+
+        assert_eq!(
+            to_hex(&signature),
+            concat!(
+                "aebb875d41b3ebbdd50e103b6e280bbedfec17da3bc22fc2affe6ad267bd7520",
+                "c7e8cfb813bf1b8f3aa0aa44975518f6f055a0d444e951c8e90f89229b51130e",
+            )
+        );
+
+        let verifies = |signature| {
+            verify_one_time_expense_settled_mark(
+                SIGNER_UUID.to_string(),
+                from_hex(SIGNATURE_PUBLIC_KEY),
+                mark.clone(),
+                signature,
+            )
+        };
+
+        assert!(verifies(signature));
+        assert!(!verifies(signed_under(one_time_expense::LABEL, &mark)));
+    }
+
+    #[test]
+    fn test_a_client_signs_group_information_as_known() {
+        let information = GroupInformation {
+            group_uuid: "0b4f1a0e-5c3d-8e2a-9f61-7d2c4b8a1e05".to_string(),
+            revision: 3,
+            title: "Lisbon trip".to_string(),
+            description: "Flights, the flat and dinners".to_string(),
+            currency_uuid: "6e0f4c2a-8b1d-4f3e-a5c7-2d9b1e8f0a64".to_string(),
+        };
+
+        let signature = known_signer(TestStore::new())
+            .sign_group_information(information.clone())
+            .unwrap();
+
+        assert_eq!(
+            to_hex(&signature),
+            concat!(
+                "dc4fb6cffe65e8375f045de2864ef9c13508523b5739f156956a2dbde530ea94",
+                "9581ca194d721d5c6ffc07ba5912571bf0f6c24c23d28c19588611aa6ec7fd09",
+            )
+        );
+
+        let verifies = |signature| {
+            verify_group_information(
+                SIGNER_UUID.to_string(),
+                from_hex(SIGNATURE_PUBLIC_KEY),
+                information.clone(),
+                signature,
+            )
+        };
+
+        assert!(verifies(signature));
+        assert!(!verifies(signed_under(group_expense::LABEL, &information)));
+    }
+
+    #[test]
+    fn test_a_client_signs_a_group_expense_as_known() {
+        let version = known_version();
+
+        let mut unsorted = version.clone();
+        unsorted.beneficiaries.reverse();
+
+        let signature = known_signer(TestStore::new())
+            .sign_group_expense(unsorted)
+            .unwrap();
+
+        assert_eq!(
+            to_hex(&signature),
+            concat!(
+                "5e7f5bd4202614263fdfb0391b8ee603383c6400b18fa1f5ffff30830450480a",
+                "19297543f06f832cc9dfdba2e0f417eac573362b05e9e12d81c5b939149c9406",
+            )
+        );
+
+        let verifies = |signature| {
+            verify_group_expense(
+                version.clone(),
+                SIGNER_UUID.to_string(),
+                from_hex(SIGNATURE_PUBLIC_KEY),
+                signature,
+            )
+        };
+
+        assert!(verifies(signature));
+        assert!(!verifies(signed_under(
+            group_expense::DELETION_LABEL,
+            &version
+        )));
+        assert!(!verifies(signed_under(group_information::LABEL, &version)));
+    }
+
+    #[test]
+    fn test_a_client_signs_a_group_expense_deletion_as_known() {
+        let deletion = known_deletion();
+
+        let signature = known_signer(TestStore::new())
+            .sign_group_expense_deletion(deletion.clone())
+            .unwrap();
+
+        assert_eq!(
+            to_hex(&signature),
+            concat!(
+                "d99bbb7c203c25f357aa47b819e4e558cf1ba8877da7d0bce95cd88a194c4b97",
+                "2a3dc5e2542c748ba996282f57909988b5b9302cd311d5b9d18d145f0258bf07",
+            )
+        );
+
+        let verifies = |signature| {
+            verify_group_expense_deletion(
+                deletion.clone(),
+                known_version(),
+                SIGNER_UUID.to_string(),
+                from_hex(SIGNATURE_PUBLIC_KEY),
+                signature,
+            )
+        };
+
+        assert!(verifies(signature));
+        assert!(!verifies(signed_under(group_expense::LABEL, &deletion)));
+    }
+
     #[test]
     fn test_only_the_last_resort_key_package_is_marked_as_such() {
         let alice = TestUser::new();
@@ -4437,6 +4839,46 @@ mod tests {
     /// Seconds since the Unix epoch, as the expiry of a key package is kept.
     fn now() -> u64 {
         MlsTime::now().seconds_since_epoch()
+    }
+
+    /// When `key_package`, serialised, expires, in seconds since the Unix
+    /// epoch.
+    fn expiration_of(key_package: &[u8]) -> u64 {
+        MlsMessage::from_bytes(key_package)
+            .unwrap()
+            .as_key_package()
+            .unwrap()
+            .expiration()
+            .unwrap()
+            .seconds_since_epoch()
+    }
+
+    /// Pins how long a key package is valid and kept once it has expired,
+    /// ninety days each, and how many one-time key packages one publication
+    /// holds at most, as the DuckCount API takes them.
+    #[test]
+    fn test_key_packages_are_published_and_kept_as_known() {
+        assert_eq!(KEY_PACKAGE_LIFETIME, Duration::from_secs(7_776_000));
+        assert_eq!(
+            KEY_PACKAGE_RETENTION_AFTER_EXPIRY,
+            Duration::from_secs(7_776_000)
+        );
+        assert_eq!(MAX_ONE_TIME_KEY_PACKAGES_PER_PUBLICATION, 100);
+
+        let alice = TestUser::new();
+
+        let before = now();
+        let bundle = alice.client.generate_key_packages(150).unwrap();
+        let after = now();
+
+        assert_eq!(bundle.one_time_key_packages.len(), 100);
+        assert_eq!(alice.store.count(MlsNamespace::KeyPackage), 101);
+
+        for key_package in
+            std::iter::once(&bundle.last_resort_key_package).chain(&bundle.one_time_key_packages)
+        {
+            assert!((before + 7_776_000..=after + 7_776_000).contains(&expiration_of(key_package)));
+        }
     }
 
     #[test]
@@ -4608,6 +5050,77 @@ mod tests {
                 .is_err()
         );
         assert_eq!(bob.store.count(MlsNamespace::GroupState), 0);
+    }
+
+    /// Pins the record of a deleted group, kept unsealed under
+    /// `deleted-group/` and the group's id: when the last key package held as
+    /// it went expires, then the epoch it was at, `u64::MAX` for one whose
+    /// state did not open, eight bytes each, big-endian.
+    #[test]
+    fn test_the_record_of_a_deleted_group_is_written_as_known() {
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+
+        // The only key package Bob holds, which a join leaves him.
+        let last_resort = bob
+            .client
+            .generate_key_packages(0)
+            .unwrap()
+            .last_resort_key_package;
+        let openable_until = expiration_of(&last_resort);
+
+        let join = || {
+            let invitee = InviteeKeyPackage {
+                user_uuid: bob.uuid.clone(),
+                key_package: last_resort.clone(),
+            };
+
+            let creation = alice
+                .client
+                .create_group(None, vec![invitee], None)
+                .unwrap();
+
+            bob.client
+                .join_group(creation.welcome, None, uuids(&[&alice]), true)
+                .unwrap()
+        };
+
+        let record = |group_id: &[u8]| {
+            bob.store
+                .get(
+                    MlsNamespace::Metadata,
+                    [b"deleted-group/".as_slice(), group_id].concat(),
+                )
+                .unwrap()
+                .unwrap()
+        };
+
+        let readable = join();
+        bob.client.delete_group(readable.clone()).unwrap();
+
+        assert_eq!(
+            record(&readable),
+            [openable_until.to_be_bytes(), 1u64.to_be_bytes()].concat()
+        );
+
+        let unreadable = join();
+
+        let mut sealed = bob
+            .store
+            .get(MlsNamespace::GroupState, unreadable.clone())
+            .unwrap()
+            .unwrap();
+        *sealed.last_mut().unwrap() ^= 1;
+
+        bob.store
+            .put(MlsNamespace::GroupState, unreadable.clone(), sealed)
+            .unwrap();
+        bob.client.delete_group(unreadable.clone()).unwrap();
+
+        assert_eq!(
+            record(&unreadable),
+            [openable_until.to_be_bytes(), u64::MAX.to_be_bytes()].concat()
+        );
     }
 
     #[test]
@@ -5110,6 +5623,166 @@ mod tests {
         assert!(matches!(error, MlsError::StorageIntegrityFailed));
     }
 
+    /// The key records are sealed under, for [`SECRET`] and the stored salt
+    /// `salt`: Argon2id, version 0x13, 19 MiB, 2 passes and 1 lane over the
+    /// salt's text.
+    fn sealing_key(salt: &[u8]) -> [u8; 32] {
+        let mut key = [0u8; 32];
+
+        Argon2::new(
+            Algorithm::Argon2id,
+            Version::V0x13,
+            Params::new(19 * 1024, 2, 1, None).unwrap(),
+        )
+        .hash_password_into(SECRET, salt, &mut key)
+        .unwrap();
+
+        key
+    }
+
+    /// Opens `sealed`, read from the slot of the namespace tagged `tag` and
+    /// `key`, with AES-256-GCM alone: its first 12 bytes the nonce, the rest
+    /// the ciphertext, sealed for the tag then the key.
+    fn open_sealed(sealing_key: &[u8; 32], tag: u8, key: &[u8], sealed: &[u8]) -> Vec<u8> {
+        let (nonce, ciphertext) = sealed.split_at(12);
+
+        Aes256Gcm::new_from_slice(sealing_key)
+            .unwrap()
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: &[&[tag], key].concat(),
+                },
+            )
+            .unwrap()
+    }
+
+    /// A client opened on an empty store draws the salt it derives its
+    /// sealing key with, and stores it unsealed, as the text it derives it
+    /// from.
+    #[test]
+    fn test_a_new_client_stores_the_salt_it_seals_under_in_the_clear() {
+        let alice = TestUser::new();
+
+        let salt = alice
+            .store
+            .get(MlsNamespace::Metadata, b"sealing-salt".to_vec())
+            .unwrap()
+            .unwrap();
+
+        // 16 random bytes, in Base64 without padding.
+        assert_eq!(salt.len(), 22);
+        assert!(
+            salt.iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"+/".contains(byte))
+        );
+
+        let signer = alice
+            .store
+            .get(MlsNamespace::Signer, alice.uuid.as_bytes().to_vec())
+            .unwrap()
+            .unwrap();
+
+        let opened = open_sealed(&sealing_key(&salt), 6, alice.uuid.as_bytes(), &signer);
+
+        assert!(opened.ends_with(&alice.client.signature_public_key()));
+    }
+
+    /// Pins how a record is sealed for its slot: under the key derived from
+    /// the secret and the stored salt, the nonce ahead of the ciphertext, and
+    /// bound to the namespace's tag then the key. Changing any of it leaves
+    /// every record stored so far unreadable.
+    #[test]
+    fn test_records_are_sealed_as_known() {
+        let sealed_namespaces = [
+            (MlsNamespace::GroupState, 1),
+            (MlsNamespace::GroupEpoch, 2),
+            (MlsNamespace::KeyPackage, 3),
+            (MlsNamespace::IdentityPin, 4),
+            (MlsNamespace::Signer, 6),
+        ];
+
+        assert_eq!(MlsNamespace::Metadata.tag(), 5);
+
+        let store = TestStore::new();
+        let salt = b"AAAAAAAAAAAAAAAAAAAAAA";
+
+        store
+            .put(
+                MlsNamespace::Metadata,
+                b"sealing-salt".to_vec(),
+                salt.to_vec(),
+            )
+            .unwrap();
+
+        let host: Arc<dyn MlsStore> = store;
+        let sealing = SealingKey::load_or_create(&SECRET.to_vec(), &host).unwrap();
+
+        for (namespace, tag) in sealed_namespaces {
+            assert_eq!(namespace.tag(), tag);
+
+            let sealed = sealing.seal(namespace, b"key", b"payload").unwrap();
+
+            assert_eq!(
+                open_sealed(&sealing_key(salt), tag, b"key", &sealed),
+                b"payload"
+            );
+        }
+    }
+
+    /// Pins what a client's own key pair and a pin are stored as, once
+    /// opened: the private key's length, as four bytes big-endian, then the
+    /// private key and the public key, under the user's UUID; and the pinned
+    /// key alone, under the pinned user's.
+    #[test]
+    fn test_the_signer_and_a_pin_are_stored_as_known() {
+        let store = TestStore::new();
+        let salt = b"AAAAAAAAAAAAAAAAAAAAAA";
+
+        store
+            .put(
+                MlsNamespace::Metadata,
+                b"sealing-salt".to_vec(),
+                salt.to_vec(),
+            )
+            .unwrap();
+
+        let client = known_signer(store.clone());
+        let key = sealing_key(salt);
+
+        let signer = store
+            .get(MlsNamespace::Signer, SIGNER_UUID.as_bytes().to_vec())
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            open_sealed(&key, 6, SIGNER_UUID.as_bytes(), &signer),
+            [
+                &[0, 0, 0, 64][..],
+                &from_hex(SIGNATURE_PRIVATE_KEY),
+                &from_hex(SIGNATURE_PUBLIC_KEY),
+            ]
+            .concat()
+        );
+
+        let peer_uuid = "fedcba98-7654-4321-8fed-cba987654321";
+
+        client
+            .pin_identity(peer_uuid.to_string(), b"a peer's key".to_vec())
+            .unwrap();
+
+        let pin = store
+            .get(MlsNamespace::IdentityPin, peer_uuid.as_bytes().to_vec())
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            open_sealed(&key, 4, peer_uuid.as_bytes(), &pin),
+            b"a peer's key"
+        );
+    }
+
     #[test]
     fn test_concurrent_removals_of_a_departed_member_converge_on_server_order() {
         // Carol has left, and Alice, the creator, and Bob both commit her
@@ -5370,6 +6043,39 @@ mod tests {
                 .keys(MlsNamespace::GroupEpoch)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    /// Pins the keys a group is stored under: its id for its state, and for
+    /// each epoch kept, the id's length, as two bytes big-endian, the id, then
+    /// the epoch, as eight. Changing either leaves every group stored so far
+    /// where nothing looks for it.
+    #[test]
+    fn test_a_group_is_stored_under_known_keys() {
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+
+        let groups = establish_group(&alice, &[&bob]);
+        let group_id = groups[0].mls_group_id().unwrap();
+
+        for _ in 0..4 {
+            groups[0].update().unwrap();
+            accept(&groups[0]);
+        }
+
+        assert_eq!(group_id.len(), 32);
+
+        let mut epoch_keys = alice.store.keys(MlsNamespace::GroupEpoch).unwrap();
+        epoch_keys.sort();
+
+        assert_eq!(
+            epoch_keys,
+            [2u64, 3, 4].map(|epoch| [&[0x00, 0x20][..], &group_id, &epoch.to_be_bytes()].concat())
+        );
+
+        assert_eq!(
+            alice.store.keys(MlsNamespace::GroupState).unwrap(),
+            [group_id]
         );
     }
 

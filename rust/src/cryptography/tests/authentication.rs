@@ -18,6 +18,7 @@ mod tests {
             },
             reauth::ReAuth,
             registration::{Registration, RegistrationFinishResult},
+            root_key_wrapping_key,
         },
         encryption::encrypted_field::EncryptedField,
     };
@@ -271,6 +272,20 @@ mod tests {
         let root_key = login.unseal_root_key(&sealed_root_key).unwrap();
 
         assert_eq!(root_key, registration_result.root_key);
+    }
+
+    /// Pins the key the root key is sealed under: the export key's first 32
+    /// bytes, as they are, and none from an export key shorter than that.
+    #[test]
+    fn test_the_root_key_is_sealed_under_the_first_32_bytes_of_the_export_key() {
+        let export_key = (0u8..64).collect::<Vec<_>>();
+
+        assert_eq!(
+            root_key_wrapping_key(&export_key).unwrap().as_slice(),
+            (0u8..32).collect::<Vec<_>>()
+        );
+
+        assert!(root_key_wrapping_key(&export_key[..31]).is_none());
     }
 
     /// The export key is zeroized once it has unsealed a root key, so a second

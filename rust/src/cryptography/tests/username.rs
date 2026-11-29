@@ -14,6 +14,19 @@ mod tests {
         assert_eq!(normalize_username("AlIcE42"), "alice42");
     }
 
+    /// Normalizing lowercases before it keeps only ASCII letters and digits:
+    /// the Kelvin sign lowercases to an ASCII "k", which is kept, and the
+    /// handle hashes as the one spelled with it.
+    #[test]
+    fn test_normalizing_lowercases_before_dropping_anything() {
+        assert_eq!(normalize_username("\u{212A}elvin"), "kelvin");
+
+        assert_eq!(
+            hash_discovery_username("\u{212A}elvin").unwrap(),
+            hash_discovery_username("kelvin").unwrap()
+        );
+    }
+
     #[test]
     fn test_validate_username_rejects_empty() {
         assert_eq!(validate_username("").unwrap_err(), UsernameError::Empty);
@@ -139,6 +152,21 @@ mod tests {
             digest
                 .chars()
                 .all(|character| character.is_ascii_digit() || ('a'..='f').contains(&character))
+        );
+    }
+
+    /// A login username is hashed as what normalizing leaves of it, and only
+    /// that is validated, so one typed with characters normalizing drops
+    /// still logs in as the account it always did.
+    #[test]
+    fn test_hash_login_username_hashes_what_normalizing_leaves() {
+        let digest = hash_login_username("alice@duckcount.app").unwrap();
+
+        assert_eq!(digest, hash_login_username("aliceduckcountapp").unwrap());
+        assert_eq!(
+            digest,
+            "cfdf740c43d7959d8967823e9696677d110bdb94c451ca07ff7662593f183140\
+             8936dfc8f8bc4973b2f99a84e8e179f42a378bcab7e56dae80081685392af400"
         );
     }
 

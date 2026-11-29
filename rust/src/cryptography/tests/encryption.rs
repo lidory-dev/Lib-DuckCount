@@ -10,6 +10,7 @@ mod tests {
             encrypt_deterministically_using_symmetric_key, encrypt_using_symmetric_key,
             encrypt_using_symmetric_key_with_associated_data,
         },
+        encrypted_field::EncryptedField,
         keys::{
             generate_symmetric_deterministic_encryption_key, generate_symmetric_encryption_key,
         },
@@ -39,6 +40,25 @@ mod tests {
         let decrypted = decrypt_deterministically_using_symmetric_key(&key, &ciphertext).unwrap();
 
         assert_eq!(decrypted, plaintext);
+    }
+
+    /// Pins deterministic encryption: AES-256-SIV under the fixed nonce, with
+    /// no associated data. Changing either leaves what was sealed so far
+    /// neither matched nor opened.
+    #[test]
+    fn test_deterministic_encryption_opens_and_seals_a_known_ciphertext() {
+        let key = vec![0u8; 64];
+        let sealed = hex("3477c7c5c0496ddfdbf897ccc17401ac1d");
+
+        assert_eq!(
+            encrypt_deterministically_using_symmetric_key(&key, &b"x".to_vec()).unwrap(),
+            sealed
+        );
+
+        assert_eq!(
+            decrypt_deterministically_using_symmetric_key(&key, &sealed).unwrap(),
+            b"x"
+        );
     }
 
     #[test]
@@ -210,6 +230,21 @@ mod tests {
             decrypt_using_symmetric_key_with_associated_data(&key, &sealed, &nonce, &b"x".to_vec())
                 .is_err()
         );
+    }
+
+    /// Pins the JSON an encrypted field is written as: each part in padded
+    /// Base64, under its own name.
+    #[test]
+    fn test_an_encrypted_field_is_written_as_known_json() {
+        let json = r#"{"ciphertext":"AQID","nonce":"BA=="}"#;
+
+        let field = EncryptedField::from_parts(&vec![1, 2, 3], &vec![4]);
+
+        assert_eq!(serde_json::to_string(&field).unwrap(), json);
+
+        let read: EncryptedField = serde_json::from_str(json).unwrap();
+
+        assert_eq!((read.ciphertext, read.nonce), (vec![1, 2, 3], vec![4]));
     }
 
     fn hex(digits: &str) -> Vec<u8> {
