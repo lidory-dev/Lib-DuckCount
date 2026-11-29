@@ -1,0 +1,3 @@
+[submodule "lidory-crypto-core"]
+	path = lidory-crypto-core
+	url = ../lidory-crypto-core.git
