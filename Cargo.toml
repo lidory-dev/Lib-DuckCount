@@ -13,6 +13,14 @@ uuid = { version = "1.20.0", features = ["v8"] } # Apache-2.0 OR MIT
 bigdecimal = "0.4.10"   # MIT OR Apache-2.0
 
 # Cryptography
+lidory-crypto-core = { path = "../lidory-crypto-core", default-features = false, features = [
+    "hashing",
+    "encryption",
+    "opaque",
+    "signatures",
+    "mls",
+    "uniffi",
+] }
 rand = "0.8.5" # MIT OR Apache-2.0
 argon2 = "0.5.3" # MIT OR Apache-2.0
 opaque-ke = { version = "4.0.1", features = [

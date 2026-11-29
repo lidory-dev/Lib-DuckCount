@@ -1,11 +1,11 @@
 //! The UUID of a one-time expense, derived rather than chosen, see
-//! [`derived_uuid`](crate::cryptography::hashing::derived_uuid).
+//! [`derived_uuid`](lidory_crypto_core::hashing::derived_uuid).
 //!
 //! The creditor's device has to know an expense's UUID before posting it: the
 //! copy of the expense key it keeps on the server names the expense, and goes
 //! in the same request.
 
-use crate::cryptography::hashing::derived_uuid::{is_derived_from, mint};
+use lidory_crypto_core::hashing::derived_uuid::{is_derived_from, mint};
 
 /// The identity of a new one-time expense: the nonce to send the server, and
 /// the UUID it derives from.

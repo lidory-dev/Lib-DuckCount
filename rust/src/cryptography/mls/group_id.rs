@@ -37,12 +37,12 @@
 //! through. Which Welcome to such a group a joiner takes is the host's to
 //! decide, see [`MlsClient::join_group`](crate::cryptography::mls::client::MlsClient::join_group).
 
+use lidory_crypto_core::hashing::group_id::{nonce_group_id, server_group_id};
 use mls_rs::extension::ExtensionType;
 use mls_rs::{Extension, ExtensionList};
 use rand::RngCore;
 use rand::rngs::OsRng;
 
-use crate::cryptography::hashing::group_id::{nonce_group_id, server_group_id};
 use crate::cryptography::mls::MlsError;
 
 /// Domain separator of the id of a group the DuckCount API holds.

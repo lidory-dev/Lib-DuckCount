@@ -2,10 +2,10 @@
 mod tests {
     use base64::Engine;
     use base64::prelude::BASE64_STANDARD;
+    use lidory_crypto_core::hashing::derived_uuid::derive;
     use uuid::Uuid;
 
     use crate::cryptography::group_expense_id::{GroupExpenseId, new_group_expense_id};
-    use crate::cryptography::hashing::derived_uuid::derive;
     use crate::cryptography::one_time_expense_id::is_one_time_expense_creditor;
 
     /// The bytes `id`'s nonce stands for, as the server decodes them.

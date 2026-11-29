@@ -1,9 +1,9 @@
 #[cfg(test)]
 mod tests {
+    use lidory_crypto_core::hashing::derived_uuid::derive;
     use uuid::Uuid;
 
     use crate::cryptography::group_uuid::new_group_id;
-    use crate::cryptography::hashing::derived_uuid::derive;
     use crate::cryptography::one_time_expense_id::is_one_time_expense_creditor;
 
     #[test]

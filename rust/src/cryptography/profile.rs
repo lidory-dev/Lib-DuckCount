@@ -1,4 +1,4 @@
-use crate::cryptography::hashing::hash_with_domain;
+use lidory_crypto_core::hashing::hash_with_domain;
 
 /// Domain separator prepended to the profile encryption key before it is hashed
 /// into the proof that its holder may read the profile it seals.

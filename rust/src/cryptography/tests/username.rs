@@ -1,11 +1,13 @@
 #[cfg(test)]
 mod tests {
+    use lidory_crypto_core::hashing::username::{
+        self, UsernameRules, hash_username, normalize_username,
+    };
     use sha3::{Digest, Sha3_512};
 
-    use crate::cryptography::hashing::username::{self, UsernameRules, hash_username};
     use crate::cryptography::username::{
         DISCOVERY_USERNAME_DOMAIN, DUCKCOUNT_USERNAMES, LOGIN_USERNAME_DOMAIN, UsernameError,
-        hash_discovery_username, hash_login_username, normalize_username, validate_username,
+        hash_discovery_username, hash_login_username, validate_username,
     };
 
     #[test]
@@ -236,10 +238,6 @@ mod tests {
             "alicé",
             "duckcountduckcountduckcountduckcount",
         ] {
-            assert_eq!(
-                normalize_username(typed),
-                username::normalize_username(typed)
-            );
             assert_eq!(
                 validate_username(typed),
                 username::validate_username(typed, &DUCKCOUNT_USERNAMES)

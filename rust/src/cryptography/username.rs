@@ -1,8 +1,7 @@
-use thiserror::Error;
-
-use crate::cryptography::hashing::username::{
+use lidory_crypto_core::hashing::username::{
     self, UsernameRules, UsernameViolation, hash_username,
 };
+use thiserror::Error;
 
 /// Maximum number of characters allowed in a username.
 const USERNAME_MAXIMUM_LENGTH: usize = 32;
@@ -63,11 +62,6 @@ impl From<UsernameViolation> for UsernameError {
             UsernameViolation::InvalidCharacter => UsernameError::InvalidCharacter,
         }
     }
-}
-
-#[uniffi::export]
-pub fn normalize_username(username: &str) -> String {
-    username::normalize_username(username)
 }
 
 /// Validates a username and returns its normalized form.

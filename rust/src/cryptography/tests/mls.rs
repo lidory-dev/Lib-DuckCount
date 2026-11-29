@@ -8,6 +8,7 @@ mod tests {
     use aes_gcm::aead::{Aead, Payload};
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
     use argon2::{Algorithm, Argon2, Params, Version};
+    use lidory_crypto_core::hashing::group_id;
     use mls_rs::client_builder::{MlsConfig, PaddingMode};
     use mls_rs::extension::built_in::RatchetTreeExt;
     use mls_rs::extension::recommended::LastResortKeyPackageExt;
@@ -30,7 +31,6 @@ mod tests {
     use uuid::Uuid;
     use zeroize::Zeroizing;
 
-    use crate::cryptography::hashing::group_id;
     use crate::cryptography::mls::client::MlsClient;
     use crate::cryptography::mls::commit_rule::{
         CommitRule, Member, MemberCommitVerdict, ProposalBundle, Roster,

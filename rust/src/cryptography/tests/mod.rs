@@ -5,7 +5,6 @@ mod group_expense;
 mod group_expense_id;
 mod group_information;
 mod group_uuid;
-mod hashing;
 mod keys;
 mod mls;
 mod one_time_expense;

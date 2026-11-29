@@ -1,12 +1,12 @@
 //! The UUID of a group the DuckCount API holds, derived rather than chosen, see
-//! [`derived_uuid`](crate::cryptography::hashing::derived_uuid).
+//! [`derived_uuid`](lidory_crypto_core::hashing::derived_uuid).
 //!
 //! The creator's device has to know a group's UUID before posting it: the
 //! group's MLS id is derived from it, see
 //! [`group_id`](crate::cryptography::mls::group_id), and the Welcome to that
 //! group goes in the same request.
 
-use crate::cryptography::hashing::derived_uuid::mint;
+use lidory_crypto_core::hashing::derived_uuid::mint;
 
 /// The identity of a new group: the nonce to send the server, and the UUID it
 /// derives from.

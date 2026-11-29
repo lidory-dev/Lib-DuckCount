@@ -1,6 +1,7 @@
 import gobley.gradle.GobleyHost
 import gobley.gradle.cargo.dsl.CargoBinaryCrateSource
 import gobley.gradle.cargo.dsl.android
+import gobley.gradle.uniffi.tasks.BuildUniffiBindingsTask
 import gobley.gradle.uniffi.tasks.InstallUniffiBindgenTask
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import javax.inject.Inject
@@ -14,6 +15,12 @@ plugins {
     id("dev.gobley.uniffi") version "0.3.7"
     kotlin("plugin.atomicfu") version libs.versions.kotlin
 }
+
+// The library also exports lidory-crypto-core's shared types, under that crate's own namespace,
+// but Gobley generates and cinterops the namespace of this crate only. The core's bindings come
+// from the same library and merged config, next to this crate's.
+val cryptoCoreNamespace = "lidory_crypto_core"
+val uniffiBindingsDirectory: Provider<Directory> = layout.buildDirectory.dir("generated/uniffi")
 
 kotlin {
     androidTarget {
@@ -29,6 +36,16 @@ kotlin {
         iosTarget.binaries.framework {
             baseName = "LibDuckCount"
             isStatic = true
+        }
+        iosTarget.compilations.getByName("main").cinterops.register("uniffiLidoryCryptoCore") {
+            packageName("$cryptoCoreNamespace.cinterop")
+            header(uniffiBindingsDirectory.map {
+                it.file("nativeInterop/cinterop/headers/$cryptoCoreNamespace/$cryptoCoreNamespace.h")
+            })
+            defFile(uniffiBindingsDirectory.map { it.file("nativeInterop/cinterop/dummy.def") })
+            tasks.named(interopProcessingTaskName) {
+                dependsOn("buildUniffiBindings", "generateDummyDefFile")
+            }
         }
     }
 
@@ -92,6 +109,27 @@ cargo {
 interface ExecOperationsHolder {
     @get:Inject
     val execOperations: ExecOperations
+}
+
+tasks.withType<BuildUniffiBindingsTask>().configureEach {
+    val exec = objects.newInstance<ExecOperationsHolder>().execOperations
+    val bindgenFile = bindgen
+    val library = source
+    val mergedConfig = config
+    val bindings = outputDirectory
+    val crate = cryptoCoreNamespace
+
+    doLast {
+        exec.exec {
+            commandLine(
+                bindgenFile.get().asFile.path,
+                "--library", library.get().asFile.path,
+                "--crate", crate,
+                "--config", mergedConfig.get().asFile.path,
+                "--out-dir", bindings.get().asFile.path,
+            )
+        }
+    }
 }
 
 // `cargo install` ignores the lock file of what it installs unless told otherwise, and Gobley
