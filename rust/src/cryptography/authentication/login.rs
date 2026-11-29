@@ -50,7 +50,8 @@ impl Login {
     }
 
     /// Completes the login process, producing the final message to send to the
-    /// server and the export key derived from the password.
+    /// server and keeping the export key for
+    /// [`unseal_root_key`](Self::unseal_root_key).
     ///
     /// # Arguments
     ///
@@ -61,10 +62,10 @@ impl Login {
     ///
     /// A `Result` containing a [`LoginFinishResult`] if successful, or an
     /// [`AuthenticationError`] otherwise. On success the result holds the
-    /// serialized `CredentialFinalization` message to send to the server and
-    /// the export key derived from the password. The export key matches the one
-    /// returned by registration for the same password and never leaves the
-    /// client, so it is suitable for deriving client-side encryption keys.
+    /// serialized `CredentialFinalization` message to send to the server. The
+    /// export key derived from the password is not returned: it stays in this
+    /// object, never leaving the client, until
+    /// [`unseal_root_key`](Self::unseal_root_key) opens the root key with it.
     ///
     /// # Errors
     ///
