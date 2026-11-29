@@ -108,11 +108,11 @@
 //! that no other kind of signature can be passed off as either, or either as
 //! one of another kind.
 
+use lidory_crypto_core::mls::client::MlsClient;
 use lidory_crypto_core::signatures::{error::MlsError, sign_content};
 use mls_rs_codec::{MlsEncode, MlsSize};
 
 use crate::algorithm::expense::MAX_GROUP_EXPENSE_EDITS;
-use crate::cryptography::mls::client::MlsClient;
 
 /// The `SignContent` label of a group expense signature.
 pub(crate) const LABEL: &[u8] = b"DuckCount 1.0 GroupExpense";

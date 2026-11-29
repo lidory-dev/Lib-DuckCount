@@ -16,6 +16,7 @@ mod tests {
 
     use base64::Engine;
     use base64::prelude::BASE64_STANDARD;
+    use lidory_crypto_core::mls::config::mls_rules;
     use lidory_crypto_core::mls::storage::{MlsNamespace, MlsStore, MlsStoreError};
     use lidory_crypto_core::mls::types::InviteeKeyPackage;
     use lidory_crypto_core::signatures::suite::{CIPHER_SUITE, crypto_provider};
@@ -27,8 +28,6 @@ mod tests {
 
     use crate::cryptography::mls::MAX_GROUP_MEMBERS;
     use crate::cryptography::mls::client::MlsClient;
-    use crate::cryptography::mls::config::mls_rules;
-    use crate::cryptography::mls::storage::group_state::with_limits_outside_tests;
 
     // The DuckCount API's caps, each the most characters the field may hold as
     // it sits in the request's JSON, Base64 or the envelope's own JSON. They
@@ -198,168 +197,166 @@ mod tests {
 
     #[test]
     fn test_the_largest_message_of_each_kind_fits_the_cap_the_api_holds_it_to() {
-        with_limits_outside_tests(|| {
-            let creator_uuid = Uuid::new_v4().to_string();
-            let creator = MlsClient::new(
-                creator_uuid.clone(),
-                SECRET.to_vec(),
-                Arc::new(MemoryStore::default()),
+        let creator_uuid = Uuid::new_v4().to_string();
+        let creator = MlsClient::new(
+            creator_uuid.clone(),
+            SECRET.to_vec(),
+            Arc::new(MemoryStore::default()),
+        )
+        .unwrap();
+
+        // A group created with a hundred members, the most its Welcome
+        // ever seats, handing over every member's profile key.
+        let invitees = stranger_invitations(MAX_GROUP_MEMBERS - 1);
+        let members = std::iter::once(creator_uuid.clone())
+            .chain(invitees.iter().map(|invitee| invitee.user_uuid.clone()))
+            .collect::<Vec<_>>();
+
+        let group_uuid = Uuid::new_v4().to_string();
+
+        let creation = creator
+            .create_group(
+                Some(group_uuid.clone()),
+                invitees,
+                Some(welcome_payload(&members)),
             )
             .unwrap();
 
-            // A group created with a hundred members, the most its Welcome
-            // ever seats, handing over every member's profile key.
-            let invitees = stranger_invitations(MAX_GROUP_MEMBERS - 1);
-            let members = std::iter::once(creator_uuid.clone())
-                .chain(invitees.iter().map(|invitee| invitee.user_uuid.clone()))
-                .collect::<Vec<_>>();
+        let creation_welcome = wire_length(&creation.welcome);
+        assert!(
+            creation_welcome <= MAX_WELCOME_LENGTH,
+            "creation Welcome: {creation_welcome}"
+        );
 
-            let group_uuid = Uuid::new_v4().to_string();
+        let full = creator.load_group(creation.mls_group_id).unwrap();
 
-            let creation = creator
-                .create_group(
-                    Some(group_uuid.clone()),
-                    invitees,
-                    Some(welcome_payload(&members)),
-                )
-                .unwrap();
+        // The largest application message, to every other member of it.
+        let posted = wire_length(
+            &full
+                .encrypt_application_message(profile_keys_message(&members))
+                .unwrap(),
+        );
+        assert!(
+            posted <= MAX_GROUP_APPLICATION_MESSAGE_LENGTH,
+            "profile keys message: {posted}"
+        );
 
-            let creation_welcome = wire_length(&creation.welcome);
-            assert!(
-                creation_welcome <= MAX_WELCOME_LENGTH,
-                "creation Welcome: {creation_welcome}"
-            );
+        // The GroupInfo a member of a hundred exports for another to
+        // rejoin from, the whole tree in it, and the Commit the other
+        // rejoins with, which encrypts the path to every member: the
+        // creator's own, back on a device a log-out emptied.
+        let group_info = full.rejoin_group_info().unwrap();
 
-            let full = creator.load_group(creation.mls_group_id).unwrap();
+        let exported = wire_length(&group_info);
+        assert!(
+            exported <= MAX_GROUP_INFO_LENGTH,
+            "GroupInfo of a hundred: {exported}"
+        );
 
-            // The largest application message, to every other member of it.
-            let posted = wire_length(
-                &full
-                    .encrypt_application_message(profile_keys_message(&members))
-                    .unwrap(),
-            );
-            assert!(
-                posted <= MAX_GROUP_APPLICATION_MESSAGE_LENGTH,
-                "profile keys message: {posted}"
-            );
+        let signed_back_in = MlsClient::restore(
+            creator_uuid.clone(),
+            SECRET.to_vec(),
+            Arc::new(MemoryStore::default()),
+            creator.signature_private_key(),
+            creator.signature_public_key(),
+        )
+        .unwrap();
 
-            // The GroupInfo a member of a hundred exports for another to
-            // rejoin from, the whole tree in it, and the Commit the other
-            // rejoins with, which encrypts the path to every member: the
-            // creator's own, back on a device a log-out emptied.
-            let group_info = full.rejoin_group_info().unwrap();
-
-            let exported = wire_length(&group_info);
-            assert!(
-                exported <= MAX_GROUP_INFO_LENGTH,
-                "GroupInfo of a hundred: {exported}"
-            );
-
-            let signed_back_in = MlsClient::restore(
-                creator_uuid.clone(),
-                SECRET.to_vec(),
-                Arc::new(MemoryStore::default()),
-                creator.signature_private_key(),
-                creator.signature_public_key(),
+        let rejoin = signed_back_in
+            .rejoin_group(
+                group_info,
+                group_uuid,
+                full.epoch().unwrap(),
+                members[1..].to_vec(),
+                Vec::new(),
             )
             .unwrap();
 
-            let rejoin = signed_back_in
-                .rejoin_group(
-                    group_info,
-                    group_uuid,
-                    full.epoch().unwrap(),
-                    members[1..].to_vec(),
-                    Vec::new(),
-                )
-                .unwrap();
+        let rejoin_commit = wire_length(&rejoin.commit);
+        assert!(
+            rejoin_commit <= MAX_COMMIT_LENGTH,
+            "rejoin of one of a hundred: {rejoin_commit}"
+        );
 
-            let rejoin_commit = wire_length(&rejoin.commit);
-            assert!(
-                rejoin_commit <= MAX_COMMIT_LENGTH,
-                "rejoin of one of a hundred: {rejoin_commit}"
-            );
+        // Removing one of a hundred, which encrypts the path to every
+        // member staying.
+        let removal = wire_length(&full.remove_members(vec![members[1].clone()]).unwrap());
+        assert!(
+            removal <= MAX_COMMIT_LENGTH,
+            "removal of one of a hundred: {removal}"
+        );
 
-            // Removing one of a hundred, which encrypts the path to every
-            // member staying.
-            let removal = wire_length(&full.remove_members(vec![members[1].clone()]).unwrap());
-            assert!(
-                removal <= MAX_COMMIT_LENGTH,
-                "removal of one of a hundred: {removal}"
-            );
+        // Adding ninety-nine to a group of the creator alone, the largest
+        // Commit there is: it carries every key package it adds.
+        let alone = creator
+            .create_group(
+                Some(Uuid::new_v4().to_string()),
+                stranger_invitations(1),
+                None,
+            )
+            .unwrap();
+        let alone = creator.load_group(alone.mls_group_id).unwrap();
+        let only_other = alone
+            .members()
+            .unwrap()
+            .into_iter()
+            .map(|member| member.user_uuid)
+            .find(|uuid| *uuid != creator_uuid)
+            .unwrap();
 
-            // Adding ninety-nine to a group of the creator alone, the largest
-            // Commit there is: it carries every key package it adds.
-            let alone = creator
-                .create_group(
-                    Some(Uuid::new_v4().to_string()),
-                    stranger_invitations(1),
-                    None,
-                )
-                .unwrap();
-            let alone = creator.load_group(alone.mls_group_id).unwrap();
-            let only_other = alone
-                .members()
-                .unwrap()
-                .into_iter()
-                .map(|member| member.user_uuid)
-                .find(|uuid| *uuid != creator_uuid)
-                .unwrap();
+        alone.remove_members(vec![only_other]).unwrap();
+        alone.apply_pending_commit().unwrap();
 
-            alone.remove_members(vec![only_other]).unwrap();
-            alone.apply_pending_commit().unwrap();
+        let addition = alone
+            .add_members(
+                stranger_invitations(MAX_GROUP_MEMBERS - 1),
+                Some(welcome_payload(&members)),
+            )
+            .unwrap();
 
-            let addition = alone
-                .add_members(
-                    stranger_invitations(MAX_GROUP_MEMBERS - 1),
-                    Some(welcome_payload(&members)),
-                )
-                .unwrap();
+        let addition_commit = wire_length(&addition.commit);
+        let addition_welcome = wire_length(&addition.welcome);
+        assert!(
+            addition_commit <= MAX_COMMIT_LENGTH,
+            "addition Commit: {addition_commit}"
+        );
+        assert!(
+            addition_welcome <= MAX_WELCOME_LENGTH,
+            "addition Welcome: {addition_welcome}"
+        );
 
-            let addition_commit = wire_length(&addition.commit);
-            let addition_welcome = wire_length(&addition.welcome);
-            assert!(
-                addition_commit <= MAX_COMMIT_LENGTH,
-                "addition Commit: {addition_commit}"
-            );
-            assert!(
-                addition_welcome <= MAX_WELCOME_LENGTH,
-                "addition Welcome: {addition_welcome}"
-            );
+        // A key package of each kind.
+        let bundle = creator.generate_key_packages(1).unwrap();
 
-            // A key package of each kind.
-            let bundle = creator.generate_key_packages(1).unwrap();
+        for key_package in
+            std::iter::once(&bundle.last_resort_key_package).chain(&bundle.one_time_key_packages)
+        {
+            let length = wire_length(key_package);
+            assert!(length <= MAX_KEY_PACKAGE_LENGTH, "key package: {length}");
+        }
 
-            for key_package in std::iter::once(&bundle.last_resort_key_package)
-                .chain(&bundle.one_time_key_packages)
-            {
-                let length = wire_length(key_package);
-                assert!(length <= MAX_KEY_PACKAGE_LENGTH, "key package: {length}");
-            }
+        // The largest share of expense keys, sent with the Welcome to the
+        // channel while its peer has not been seen in it, in the envelope
+        // the app sends a direct message in, its `DirectMessageEnvelope`.
+        let channel = creator
+            .create_group(None, stranger_invitations(1), None)
+            .unwrap();
+        let share = creator
+            .load_group(channel.mls_group_id.clone())
+            .unwrap()
+            .encrypt_application_message(vec![b'k'; MAX_KEY_SHARE_PLAINTEXT])
+            .unwrap();
 
-            // The largest share of expense keys, sent with the Welcome to the
-            // channel while its peer has not been seen in it, in the envelope
-            // the app sends a direct message in, its `DirectMessageEnvelope`.
-            let channel = creator
-                .create_group(None, stranger_invitations(1), None)
-                .unwrap();
-            let share = creator
-                .load_group(channel.mls_group_id.clone())
-                .unwrap()
-                .encrypt_application_message(vec![b'k'; MAX_KEY_SHARE_PLAINTEXT])
-                .unwrap();
-
-            let envelope = json!({
-                "mls_group_id": BASE64_STANDARD.encode(&channel.mls_group_id),
-                "message": BASE64_STANDARD.encode(&share),
-                "welcome": BASE64_STANDARD.encode(&channel.welcome),
-            })
-            .to_string()
-            .len();
-            assert!(
-                envelope <= MAX_DIRECT_MESSAGE_LENGTH,
-                "key share envelope: {envelope}"
-            );
-        });
+        let envelope = json!({
+            "mls_group_id": BASE64_STANDARD.encode(&channel.mls_group_id),
+            "message": BASE64_STANDARD.encode(&share),
+            "welcome": BASE64_STANDARD.encode(&channel.welcome),
+        })
+        .to_string()
+        .len();
+        assert!(
+            envelope <= MAX_DIRECT_MESSAGE_LENGTH,
+            "key share envelope: {envelope}"
+        );
     }
 }

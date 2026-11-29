@@ -36,10 +36,9 @@
 //! of its own, so that no other kind of signature can be passed off as a
 //! version's, or a version's as one of another kind.
 
+use lidory_crypto_core::mls::client::MlsClient;
 use lidory_crypto_core::signatures::{error::MlsError, sign_content};
 use mls_rs_codec::{MlsEncode, MlsSize};
-
-use crate::cryptography::mls::client::MlsClient;
 
 /// The `SignContent` label of a group information signature.
 pub(crate) const LABEL: &[u8] = b"DuckCount 1.0 GroupInformation";

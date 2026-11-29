@@ -1,75 +1,29 @@
 //! The MLS client: one user's identity, key packages, and groups.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+#[cfg(doc)]
+use lidory_crypto_core::mls::invitation::validate_invitees;
 use lidory_crypto_core::mls::{
-    identity::{
-        credential::{credential_for, user_uuid_from},
-        signature_key::{self, SignatureKeyPair},
-    },
-    invitation::{pin_invitees, shared_welcome, validate_invitees},
-    storage::{
-        MlsStore, identity_pin::IdentityPinStore, key_package::SealedKeyPackageStorage,
-        sealed_record::SealingKey,
-    },
-    types::{
-        GroupCreation, GroupRejoin, InviteeKeyPackage, KeyPackageBundle, VouchedMember,
-        WelcomeContents,
-    },
+    client,
+    storage::MlsStore,
+    types::{GroupCreation, GroupRejoin, InviteeKeyPackage, KeyPackageBundle, VouchedMember},
 };
-use lidory_crypto_core::signatures::{error::MlsError, fingerprint::safety_number, sign_content};
-use mls_rs::extension::ExtensionType;
-use mls_rs::extension::built_in::RatchetTreeExt;
-use mls_rs::identity::SigningIdentity;
-use mls_rs::time::MlsTime;
-use mls_rs::{Client, ExtensionList, Group, MlsMessage};
-use mls_rs_codec::MlsEncode;
-use mls_rs_core::crypto::{SignaturePublicKey, SignatureSecretKey};
+use lidory_crypto_core::signatures::error::MlsError;
+#[cfg(doc)]
+use lidory_crypto_core::signatures::fingerprint::safety_number;
 
 use crate::cryptography::mls::{
-    DUCKCOUNT_MLS, MlsProfile,
-    config::{DuckCountMlsConfig, build_client},
-    group::{MlsGroup, expected_peers, peers, pin_peers, store},
+    DUCKCOUNT_MLS,
+    group::MlsGroup,
     group_expense::{self, GroupExpenseDeletion, GroupExpenseVersion},
     group_information::{self, GroupInformation},
-    identity::pinning_provider::PinningIdentityProvider,
     invitation::{welcome_payload, welcome_payload_extensions},
-    key_package::generate_key_packages::generate_key_packages,
     one_time_expense::{self, OneTimeExpenseManifest, OneTimeExpenseSettledMark},
-    storage::group_state::SealedGroupStateStorage,
     types::WelcomeInspection,
 };
 #[cfg(doc)]
 use crate::cryptography::mls::{MAX_GROUP_MEMBERS, group_id};
-
-/// The highest epoch a Welcome, or a GroupInfo a rejoin is built from, may
-/// put a joined group at.
-///
-/// A group moves one epoch per commit, so no real group comes near it, and it
-/// sits far enough below `u64::MAX` that no run of commits can overflow the
-/// `epoch += 1` mls-rs makes on each one, which panics in a debug build. A
-/// Welcome and a GroupInfo are the only ways an epoch this device did not
-/// count up to itself reaches its state, and each is its author's to write.
-const MAX_JOINED_EPOCH: u64 = u32::MAX as u64;
-
-/// How this device came to take a GroupInfo from its signer, see
-/// [`MlsClient::rejoin_group`].
-enum SignerTrust {
-    /// This user, or a member under the key pinned for them.
-    Pinned,
-    /// A member nothing is pinned for, under the key the host holds for them.
-    Vouched,
-    /// Nobody this device takes one from.
-    None,
-}
-
-/// What [`MlsClient::rejoin_group`] checked its GroupInfo down to.
-struct RejoinedLeaf {
-    /// The index of the leaf this user holds in its tree.
-    own_index: u32,
-    /// See [`GroupRejoin::is_signer_pinned`].
-    is_signer_pinned: bool,
-}
 
 /// One user's MLS client.
 ///
@@ -85,16 +39,8 @@ struct RejoinedLeaf {
 /// The client is safe to share between threads, but MLS operations on one
 /// client are serialised: they mutate stored state, and interleaving them would
 /// corrupt it.
-#[derive(uniffi::Object)]
-pub struct MlsClient {
-    user_uuid: String,
-    client: Mutex<Client<DuckCountMlsConfig>>,
-    signature_key_pair: SignatureKeyPair,
-    pins: IdentityPinStore,
-    group_states: SealedGroupStateStorage,
-    key_packages: SealedKeyPackageStorage,
-    profile: &'static MlsProfile,
-}
+#[derive(uniffi::Object, Debug)]
+pub struct MlsClient(pub(crate) client::MlsClient);
 
 #[uniffi::export]
 impl MlsClient {
@@ -129,7 +75,12 @@ impl MlsClient {
         secret: Vec<u8>,
         store: Arc<dyn MlsStore>,
     ) -> Result<Self, MlsError> {
-        Self::with_profile(user_uuid, secret, store, &DUCKCOUNT_MLS)
+        Ok(Self(client::MlsClient::new(
+            user_uuid,
+            secret,
+            store,
+            &DUCKCOUNT_MLS,
+        )?))
     }
 
     /// Opens the MLS client for a user, installing a signature key recovered
@@ -167,14 +118,14 @@ impl MlsClient {
         signature_private_key: Vec<u8>,
         signature_public_key: Vec<u8>,
     ) -> Result<Self, MlsError> {
-        Self::restore_with_profile(
+        Ok(Self(client::MlsClient::restore(
             user_uuid,
             secret,
             store,
             signature_private_key,
             signature_public_key,
             &DUCKCOUNT_MLS,
-        )
+        )?))
     }
 
     /// The user's MLS signature public key.
@@ -182,7 +133,7 @@ impl MlsClient {
     /// This is the value to publish as the account's public key at registration,
     /// and the value peers pin. It is not secret.
     pub fn signature_public_key(&self) -> Vec<u8> {
-        self.signature_key_pair.public.as_ref().to_vec()
+        self.0.signature_public_key()
     }
 
     /// The user's MLS signature private key.
@@ -194,7 +145,7 @@ impl MlsClient {
     /// [`restore`](Self::restore). It must never be logged, sent anywhere
     /// unencrypted, or persisted outside the vault.
     pub fn signature_private_key(&self) -> Vec<u8> {
-        self.signature_key_pair.secret.as_ref().to_vec()
+        self.0.signature_private_key()
     }
 
     /// Signs one version of a one-time expense this user is the creditor of.
@@ -210,7 +161,7 @@ impl MlsClient {
         &self,
         manifest: OneTimeExpenseManifest,
     ) -> Result<Vec<u8>, MlsError> {
-        one_time_expense::sign(self, manifest)
+        one_time_expense::sign(&self.0, manifest)
     }
 
     /// Signs the mark saying whether a one-time expense this user is the
@@ -227,7 +178,7 @@ impl MlsClient {
         &self,
         mark: OneTimeExpenseSettledMark,
     ) -> Result<Vec<u8>, MlsError> {
-        one_time_expense::sign_settled_mark(self, mark)
+        one_time_expense::sign_settled_mark(&self.0, mark)
     }
 
     /// Signs one version of the information of a group this user owns.
@@ -244,7 +195,7 @@ impl MlsClient {
         &self,
         information: GroupInformation,
     ) -> Result<Vec<u8>, MlsError> {
-        group_information::sign(self, information)
+        group_information::sign(&self.0, information)
     }
 
     /// Signs one version of a group expense this user writes, be it the
@@ -261,7 +212,7 @@ impl MlsClient {
     /// * `MlsError::ProtocolFailed` - If the version cannot be encoded or
     ///   signed.
     pub fn sign_group_expense(&self, version: GroupExpenseVersion) -> Result<Vec<u8>, MlsError> {
-        group_expense::sign(self, version)
+        group_expense::sign(&self.0, version)
     }
 
     /// Signs the flag saying whether a group expense is deleted, as this user
@@ -279,14 +230,14 @@ impl MlsClient {
         &self,
         deletion: GroupExpenseDeletion,
     ) -> Result<Vec<u8>, MlsError> {
-        group_expense::sign_deletion(self, deletion)
+        group_expense::sign_deletion(&self.0, deletion)
     }
 
     /// Generates key packages to publish so peers can add this user to groups
     /// while they are offline.
     ///
     /// See
-    /// [`generate_key_packages`](crate::cryptography::mls::key_package::generate_key_packages::generate_key_packages)
+    /// [`generate_key_packages`](lidory_crypto_core::mls::key_package::generate_key_packages::generate_key_packages)
     /// for what the bundle contains and how often to republish.
     ///
     /// # Arguments
@@ -303,13 +254,7 @@ impl MlsClient {
     /// * `MlsError::ProtocolFailed` - If key package generation fails.
     /// * `MlsError::StorageFailed` - If the generated secrets cannot be stored.
     pub fn generate_key_packages(&self, one_time_count: u32) -> Result<KeyPackageBundle, MlsError> {
-        let client = self.client.lock().map_err(|_| MlsError::LockPoisoned)?;
-
-        generate_key_packages(
-            &client,
-            one_time_count,
-            self.profile.max_one_time_key_packages_per_publication,
-        )
+        self.0.generate_key_packages(one_time_count)
     }
 
     /// Deletes the secrets of the key packages that expired long enough ago
@@ -333,11 +278,7 @@ impl MlsClient {
     /// * `MlsError::StorageFailed` - If the host storage fails. The records
     ///   deleted before it did stay deleted.
     pub fn prune_key_packages(&self) -> Result<u32, MlsError> {
-        let expired_before = MlsTime::now()
-            .seconds_since_epoch()
-            .saturating_sub(self.profile.key_package_retention_after_expiry.as_secs());
-
-        self.prune_key_packages_expired_before(expired_before)
+        self.0.prune_key_packages()
     }
 
     /// Creates a group containing this user and the given invitees.
@@ -397,7 +338,7 @@ impl MlsClient {
         invitees: Vec<InviteeKeyPackage>,
         welcome_payload: Option<Vec<u8>>,
     ) -> Result<GroupCreation, MlsError> {
-        self.create_group_with_extensions(
+        self.0.create_group_with_extensions(
             group_uuid,
             invitees,
             welcome_payload_extensions(welcome_payload),
@@ -465,7 +406,9 @@ impl MlsClient {
         welcome: Vec<u8>,
         expected_group_uuid: Option<String>,
     ) -> Result<WelcomeInspection, MlsError> {
-        let contents = self.inspect_welcome_contents(welcome, expected_group_uuid)?;
+        let contents = self
+            .0
+            .inspect_welcome_contents(welcome, expected_group_uuid)?;
 
         Ok(WelcomeInspection {
             committer_user_uuid: contents.committer_user_uuid,
@@ -581,21 +524,8 @@ impl MlsClient {
         expected_members: Vec<String>,
         pin_members: bool,
     ) -> Result<Vec<u8>, MlsError> {
-        let client = self.client.lock().map_err(|_| MlsError::LockPoisoned)?;
-
-        let mut opened = self.open_welcome(&client, welcome, expected_group_uuid.as_deref())?;
-
-        let peers = expected_peers(&opened.group, expected_members)?;
-
-        // Before the group is stored, so that a join failing to store it can
-        // simply be tried again: once stored, it is never joined again.
-        if pin_members {
-            pin_peers(&self.pins, &peers)?;
-        }
-
-        store(&mut opened.group)?;
-
-        Ok(opened.group.group_id().to_vec())
+        self.0
+            .join_group(welcome, expected_group_uuid, expected_members, pin_members)
     }
 
     /// Rejoins a group the DuckCount API holds from outside it, with the
@@ -732,41 +662,13 @@ impl MlsClient {
         expected_members: Vec<String>,
         vouched_members: Vec<VouchedMember>,
     ) -> Result<GroupRejoin, MlsError> {
-        let client = self.client.lock().map_err(|_| MlsError::LockPoisoned)?;
-
-        let group_info =
-            MlsMessage::from_bytes(&group_info).map_err(|_| MlsError::InvalidMessage)?;
-
-        let leaf = self.rejoined_leaf(
-            &client,
-            &group_info,
-            &expected_group_uuid,
+        self.0.rejoin_group(
+            group_info,
+            expected_group_uuid,
             expected_epoch,
             expected_members,
-            &vouched_members,
-        )?;
-
-        let group_id = self.profile.group_ids.server_group_id(&expected_group_uuid);
-
-        self.delete_held_group(&client, &group_id)?;
-        self.group_states.delete_epochs(&group_id)?;
-
-        // With no time to check leaves against, as on a join: a member who
-        // never committed keeps the leaf of the key package they were added
-        // with, whose lifetime may have ended long since.
-        let (mut group, commit) = client
-            .external_commit_builder()?
-            .with_removal(leaf.own_index)
-            .build(group_info)?;
-
-        store(&mut group)?;
-
-        Ok(GroupRejoin {
-            mls_group_id: group.group_id().to_vec(),
-            commit: commit.to_bytes()?,
-            is_signer_pinned: leaf.is_signer_pinned,
-            epoch: group.current_epoch(),
-        })
+            vouched_members,
+        )
     }
 
     /// Opens a group this user already belongs to.
@@ -786,15 +688,7 @@ impl MlsClient {
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
     /// * `MlsError::StorageIntegrityFailed` - If the stored state fails authentication.
     pub fn load_group(&self, mls_group_id: Vec<u8>) -> Result<Arc<MlsGroup>, MlsError> {
-        let client = self.client.lock().map_err(|_| MlsError::LockPoisoned)?;
-
-        let group = client.load_group(&mls_group_id)?;
-
-        Ok(Arc::new(MlsGroup::new(
-            group,
-            self.pins.clone(),
-            self.profile,
-        )))
+        Ok(Arc::new(MlsGroup(self.0.load_group(mls_group_id)?)))
     }
 
     /// Deletes a group's stored state and every retained prior epoch.
@@ -820,12 +714,7 @@ impl MlsClient {
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
     /// * `MlsError::StorageFailed` - If the host storage fails.
     pub fn delete_group(&self, mls_group_id: Vec<u8>) -> Result<(), MlsError> {
-        // Under the client lock, like every other MLS operation: a key package
-        // generated, and joined from, between reading them and writing the
-        // record would otherwise not count towards it.
-        let client = self.client.lock().map_err(|_| MlsError::LockPoisoned)?;
-
-        self.delete_held_group(&client, &mls_group_id)
+        self.0.delete_group(mls_group_id)
     }
 
     /// The safety number of this user and another, if a key is pinned for them.
@@ -854,18 +743,7 @@ impl MlsClient {
     /// * `MlsError::StorageFailed` - If the host storage fails.
     /// * `MlsError::StorageIntegrityFailed` - If the stored pin fails authentication.
     pub fn safety_number(&self, peer_user_uuid: String) -> Result<Option<String>, MlsError> {
-        Ok(self
-            .pins
-            .pinned_key(&peer_user_uuid)?
-            .map(|peer_signature_key| {
-                safety_number(
-                    self.profile.fingerprint_domain,
-                    &self.user_uuid,
-                    self.signature_key_pair.public.as_ref(),
-                    &peer_user_uuid,
-                    &peer_signature_key,
-                )
-            }))
+        self.0.safety_number(peer_user_uuid)
     }
 
     /// The signature key pinned for another user, if they have been seen.
@@ -883,7 +761,7 @@ impl MlsClient {
     /// * `MlsError::StorageFailed` - If the host storage fails.
     /// * `MlsError::StorageIntegrityFailed` - If the stored pin fails authentication.
     pub fn pinned_signature_key(&self, user_uuid: String) -> Result<Option<Vec<u8>>, MlsError> {
-        self.pins.pinned_key(&user_uuid)
+        self.0.pinned_signature_key(user_uuid)
     }
 
     /// Pins `signature_key` to `user_uuid`, unless a different one is already
@@ -901,7 +779,7 @@ impl MlsClient {
     /// * `MlsError::StorageFailed` - If the host storage fails.
     /// * `MlsError::StorageIntegrityFailed` - If a stored pin fails authentication.
     pub fn pin_identity(&self, user_uuid: String, signature_key: Vec<u8>) -> Result<(), MlsError> {
-        self.pins.verify_or_pin(&user_uuid, &signature_key)
+        self.0.pin_identity(user_uuid, signature_key)
     }
 
     /// Forgets the signature key pinned for a user, so the next one they are
@@ -920,508 +798,11 @@ impl MlsClient {
     ///
     /// * `MlsError::StorageFailed` - If the host storage fails.
     pub fn clear_identity_pin(&self, user_uuid: String) -> Result<(), MlsError> {
-        self.pins.clear(&user_uuid)
+        self.0.clear_identity_pin(user_uuid)
     }
 
     /// The UUID of the user this client belongs to.
     pub fn user_uuid(&self) -> String {
-        self.user_uuid.clone()
-    }
-}
-
-/// Deliberately opaque: the client holds the user's signature private key and
-/// every group secret derived from it, none of which may reach a log.
-impl std::fmt::Debug for MlsClient {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MlsClient")
-            .field("user_uuid", &self.user_uuid)
-            .finish_non_exhaustive()
-    }
-}
-
-/// A Welcome joined in memory and checked, see [`MlsClient::open_welcome`].
-struct OpenedWelcome {
-    group: Group<DuckCountMlsConfig>,
-    committer_user_uuid: String,
-    group_info_extensions: ExtensionList,
-}
-
-impl MlsClient {
-    /// [`new`](Self::new), under `profile` rather than DuckCount's.
-    pub fn with_profile(
-        user_uuid: String,
-        secret: Vec<u8>,
-        store: Arc<dyn MlsStore>,
-        profile: &'static MlsProfile,
-    ) -> Result<Self, MlsError> {
-        let sealing_key = SealingKey::load_or_create(&secret, &store)?;
-
-        let signature_key_pair = signature_key::load_or_create(&store, &sealing_key, &user_uuid)?;
-
-        Self::assemble(user_uuid, store, sealing_key, signature_key_pair, profile)
-    }
-
-    /// [`restore`](Self::restore), under `profile` rather than DuckCount's.
-    pub fn restore_with_profile(
-        user_uuid: String,
-        secret: Vec<u8>,
-        store: Arc<dyn MlsStore>,
-        signature_private_key: Vec<u8>,
-        signature_public_key: Vec<u8>,
-        profile: &'static MlsProfile,
-    ) -> Result<Self, MlsError> {
-        let sealing_key = SealingKey::load_or_create(&secret, &store)?;
-
-        let signature_key_pair = SignatureKeyPair {
-            secret: SignatureSecretKey::from(signature_private_key),
-            public: SignaturePublicKey::new(signature_public_key),
-        };
-
-        signature_key::save(&store, &sealing_key, &user_uuid, &signature_key_pair)?;
-
-        Self::assemble(user_uuid, store, sealing_key, signature_key_pair, profile)
-    }
-
-    /// Signs `signed` as this user, under `label`, as
-    /// [`sign_content`] describes, with the key its peers pin for them.
-    ///
-    /// # Errors
-    ///
-    /// * `MlsError::ProtocolFailed` - If `signed` cannot be encoded or signed.
-    pub fn sign_labelled(
-        &self,
-        label: &[u8],
-        signed: &impl MlsEncode,
-    ) -> Result<Vec<u8>, MlsError> {
-        sign_content::sign_labelled(
-            &self.signature_key_pair.secret,
-            label,
-            &self.user_uuid,
-            signed,
-        )
-    }
-
-    /// [`create_group`](Self::create_group), handing the invitees
-    /// `group_info_extensions` in the GroupInfo their Welcome carries rather
-    /// than DuckCount's payload, after those the group's id needs.
-    ///
-    /// # Errors
-    ///
-    /// As [`create_group`](Self::create_group), and:
-    ///
-    /// * `MlsError::ProtocolFailed` - If `group_info_extensions` holds one of
-    ///   the type a group's nonce travels in, see
-    ///   [`GroupIdScheme::check_group_info_extensions`](lidory_crypto_core::mls::group_id::GroupIdScheme::check_group_info_extensions).
-    ///   Nothing is done.
-    pub fn create_group_with_extensions(
-        &self,
-        group_uuid: Option<String>,
-        invitees: Vec<InviteeKeyPackage>,
-        group_info_extensions: ExtensionList,
-    ) -> Result<GroupCreation, MlsError> {
-        // This user counts. Before anything else, so that a list the host let
-        // grow too long costs nothing, not even a pin.
-        if invitees.len() + 1 > self.profile.group_state_limits.max_members {
-            return Err(MlsError::TooManyMembers);
-        }
-
-        // A group of this user alone would have no Welcome to send, and the
-        // DuckCount API refuses to create one.
-        if invitees.is_empty() {
-            return Err(MlsError::ProtocolFailed(
-                "A group is created with at least one invitee.".to_string(),
-            ));
-        }
-
-        self.profile
-            .group_ids
-            .check_group_info_extensions(&group_info_extensions)?;
-
-        let invitees = validate_invitees(invitees)?;
-
-        let client = self.client.lock().map_err(|_| MlsError::LockPoisoned)?;
-
-        let (group_id, mut extensions) = self
-            .profile
-            .group_ids
-            .new_mls_group_id(group_uuid.as_deref());
-
-        let mut group = client.create_group_with_id(
-            group_id.clone(),
-            ExtensionList::default(),
-            ExtensionList::default(),
-            None,
-        )?;
-
-        extensions.append(group_info_extensions);
-
-        let mut commit_builder = group.commit_builder().set_group_info_ext(extensions);
-
-        for invitee in &invitees {
-            commit_builder = commit_builder.add_member(invitee.key_package.clone())?;
-        }
-
-        let commit_output = commit_builder.build()?;
-
-        // Checked before anything is persisted: a group whose Welcome does not
-        // open for every invitee is unusable, and failing here leaves no
-        // orphaned state behind for the host to clean up blind.
-        let welcome = shared_welcome(&commit_output.welcome_messages, &invitees)?;
-
-        pin_invitees(&self.pins, &invitees)?;
-
-        // Applying immediately is safe here, and only here: this user is the
-        // only member, so no other view of the group can diverge from it.
-        group.apply_pending_commit()?;
-        store(&mut group)?;
-
-        Ok(GroupCreation {
-            mls_group_id: group_id,
-            welcome,
-        })
-    }
-
-    /// [`inspect_welcome`](Self::inspect_welcome), reading every GroupInfo
-    /// extension the Welcome carries rather than DuckCount's payload.
-    ///
-    /// # Errors
-    ///
-    /// As [`inspect_welcome`](Self::inspect_welcome).
-    pub fn inspect_welcome_contents(
-        &self,
-        welcome: Vec<u8>,
-        expected_group_uuid: Option<String>,
-    ) -> Result<WelcomeContents, MlsError> {
-        let client = self.client.lock().map_err(|_| MlsError::LockPoisoned)?;
-
-        let opened = self.open_welcome(&client, welcome, expected_group_uuid.as_deref())?;
-
-        Ok(WelcomeContents {
-            committer_user_uuid: opened.committer_user_uuid,
-            member_uuids: peers(&opened.group)?
-                .into_iter()
-                .map(|(user_uuid, _)| user_uuid)
-                .collect(),
-            group_info_extensions: opened.group_info_extensions,
-        })
-    }
-
-    /// Joins the group `welcome` is for in memory, through every check a join
-    /// makes whoever the host expects in it, the group's id checked against
-    /// the one derived for `expected_group_uuid`.
-    ///
-    /// It changes nothing, whatever it returns: mls-rs stores nothing, and
-    /// spends no key package, until `write_to_storage`, and the identity
-    /// provider it checks every member with only reads their pins. That is
-    /// what lets [`inspect_welcome`](Self::inspect_welcome) and
-    /// [`join_group`](Self::join_group) share it.
-    ///
-    /// `client` is the client, locked by the caller for as long as it needs
-    /// the group.
-    fn open_welcome(
-        &self,
-        client: &Client<DuckCountMlsConfig>,
-        welcome: Vec<u8>,
-        expected_group_uuid: Option<&str>,
-    ) -> Result<OpenedWelcome, MlsError> {
-        let welcome = MlsMessage::from_bytes(&welcome).map_err(|_| MlsError::InvalidMessage)?;
-
-        let (group, new_member_info) = client.join_group(None, &welcome, None)?;
-
-        if group.current_epoch() > MAX_JOINED_EPOCH {
-            return Err(MlsError::InvalidMessage);
-        }
-
-        // Before the store is asked about the group: the id is the key of the
-        // stored group, and of the record of its deletion, which outlives it.
-        // Whoever wrote the Welcome chose it, and only its being derived from
-        // the group the host expects keeps them from giving a channel or a
-        // contact request the id of a group the API holds, or a Welcome to one
-        // group the id of another, or making it as large as they like.
-        self.profile.group_ids.check(
-            group.group_id(),
-            expected_group_uuid,
-            &new_member_info.group_info_extensions,
-        )?;
-
-        // Counted from the tree the Welcome carries, the only word there is on
-        // who is in the group, and its author's to write.
-        if group.roster().members_iter().count() > self.profile.group_state_limits.max_members {
-            return Err(MlsError::TooManyMembers);
-        }
-
-        if self
-            .group_states
-            .has_held(group.group_id(), group.current_epoch())?
-        {
-            return Err(MlsError::GroupAlreadyJoined);
-        }
-
-        // Whoever wrote the Welcome: mls-rs checked its GroupInfo against the
-        // signature key of this leaf, which the identity provider checked
-        // against the key pinned for them, if any.
-        let committer = group.roster().member_with_index(new_member_info.sender)?;
-        let committer_user_uuid = user_uuid_from(&committer.signing_identity.credential)?;
-
-        Ok(OpenedWelcome {
-            group,
-            committer_user_uuid,
-            group_info_extensions: new_member_info.group_info_extensions,
-        })
-    }
-
-    /// Deletes the group stored under `mls_group_id`, if this device holds it,
-    /// as [`delete_group`](Self::delete_group) says.
-    ///
-    /// `client` is the client, locked by the caller.
-    fn delete_held_group(
-        &self,
-        client: &Client<DuckCountMlsConfig>,
-        mls_group_id: &[u8],
-    ) -> Result<(), MlsError> {
-        // A group no longer stored was either deleted already, and keeps the
-        // record written then, with the epoch it was at, or never joined, and
-        // has no Welcome to refuse. One whose state no longer opens, damaged
-        // or written by another version of mls-rs, goes all the same, as
-        // nothing else would ever remove it: not knowing the epoch it was at,
-        // the record refuses every Welcome to it until pruning forgets it.
-        // Only a storage failure says nothing of the state, and is worth
-        // trying again.
-        let epoch = match client.load_group(mls_group_id).map_err(MlsError::from) {
-            Ok(group) => group.current_epoch(),
-            Err(MlsError::GroupNotFound) => return Ok(()),
-            Err(error @ MlsError::StorageFailed(_)) => return Err(error),
-            Err(_) => u64::MAX,
-        };
-
-        // Holding none, it can open no Welcome, and the record may go at once.
-        let openable_until = self.key_packages.latest_expiration()?.unwrap_or(0);
-
-        self.group_states
-            .delete_group(mls_group_id, openable_until, epoch)
-    }
-
-    /// The leaf this user holds in the tree `group_info` carries, once it has
-    /// passed every check [`rejoin_group`](Self::rejoin_group) makes before it
-    /// builds anything.
-    ///
-    /// It changes nothing: the identity provider it checks the signer with
-    /// only reads their pin.
-    ///
-    /// `client` is the client, locked by the caller.
-    fn rejoined_leaf(
-        &self,
-        client: &Client<DuckCountMlsConfig>,
-        group_info: &MlsMessage,
-        expected_group_uuid: &str,
-        expected_epoch: u64,
-        mut expected_members: Vec<String>,
-        vouched_members: &[VouchedMember],
-    ) -> Result<RejoinedLeaf, MlsError> {
-        let info = group_info.as_group_info().ok_or(MlsError::InvalidMessage)?;
-        let context = info.group_context();
-
-        // Every GroupInfo `MlsGroup::rejoin_group_info` exports carries both:
-        // the tree, which the server does not store, and the key the Commit
-        // is built with.
-        if !info.extensions().has_extension(ExtensionType::EXTERNAL_PUB) {
-            return Err(MlsError::InvalidMessage);
-        }
-
-        let tree = info
-            .extensions()
-            .get_as::<RatchetTreeExt>()
-            .map_err(|_| MlsError::InvalidMessage)?
-            .ok_or(MlsError::InvalidMessage)?;
-
-        self.profile.group_ids.check(
-            &context.group_id,
-            Some(expected_group_uuid),
-            info.extensions(),
-        )?;
-
-        // The one the server stores the next Commit for: a GroupInfo of any
-        // other makes a Commit the server refuses, and members too.
-        if context.epoch != expected_epoch || context.epoch > MAX_JOINED_EPOCH {
-            return Err(MlsError::InvalidMessage);
-        }
-
-        let roster = tree.tree_data.roster();
-
-        if roster.members_iter().count() > self.profile.group_state_limits.max_members {
-            return Err(MlsError::TooManyMembers);
-        }
-
-        // Before the members are read: they are the signer's word, the tree
-        // being covered by the signature, as all the GroupInfo says is.
-        let signer = roster
-            .member_with_index(info.sender())
-            .map_err(|_| MlsError::UntrustedGroupInfo)?
-            .signing_identity;
-
-        let is_signer_pinned = match self.trust_in(&signer, vouched_members)? {
-            SignerTrust::Pinned => true,
-            SignerTrust::Vouched => false,
-            SignerTrust::None => return Err(MlsError::UntrustedGroupInfo),
-        };
-
-        client
-            .validate_group_info(group_info, &signer)
-            .map_err(|error| match error {
-                mls_rs::error::MlsError::InvalidSignature => MlsError::UntrustedGroupInfo,
-                error => error.into(),
-            })?;
-
-        let mut own_leaf = None;
-        let mut peers = Vec::new();
-
-        for member in roster.members_iter() {
-            let user_uuid = user_uuid_from(&member.signing_identity.credential)?;
-
-            if user_uuid == self.user_uuid {
-                own_leaf = Some(member);
-            } else {
-                // The signer's word for the others goes no further than what
-                // the host recorded of them: it would otherwise be free to
-                // seat a key of its own under any of their UUIDs. A pin
-                // settles it instead, as the tree is checked against it next.
-                let is_refuted = vouched_members.iter().any(|vouched| {
-                    vouched.user_uuid == user_uuid
-                        && vouched.signature_key != member.signing_identity.signature_key.as_ref()
-                });
-
-                if is_refuted && self.pins.pinned_key(&user_uuid)?.is_none() {
-                    return Err(MlsError::UntrustedGroupInfo);
-                }
-
-                peers.push(user_uuid);
-            }
-        }
-
-        // Exact, as in `expected_peers`: a tree in which two leaves share an
-        // identity is refused as the Commit is built.
-        peers.sort_unstable();
-        expected_members.sort_unstable();
-
-        if peers != expected_members {
-            return Err(MlsError::UnexpectedMembers);
-        }
-
-        // The leaf the Commit removes, which members take only for a leaf
-        // naming this user under the key the leaf the Commit seats holds,
-        // this device's.
-        let own_index = own_leaf
-            .filter(|member| {
-                member.signing_identity.signature_key == self.signature_key_pair.public
-            })
-            .map(|member| member.index)
-            .ok_or(MlsError::UnexpectedMembers)?;
-
-        Ok(RejoinedLeaf {
-            own_index,
-            is_signer_pinned,
-        })
-    }
-
-    /// Whether, and why, `signer` is somebody this device takes a GroupInfo
-    /// from: this user under their own signature key, which only their devices
-    /// hold, a member under the key pinned for them, or one no key is pinned
-    /// for under the key `vouched_members` holds for them. A pin settles it
-    /// either way: a key the host recorded from a group's tree, which is its
-    /// creator's word, never stands against one pinned.
-    ///
-    /// # Errors
-    ///
-    /// * `MlsError::StorageFailed` - If the host storage fails.
-    /// * `MlsError::StorageIntegrityFailed` - If a stored pin fails authentication.
-    fn trust_in(
-        &self,
-        signer: &SigningIdentity,
-        vouched_members: &[VouchedMember],
-    ) -> Result<SignerTrust, MlsError> {
-        let Ok(user_uuid) = user_uuid_from(&signer.credential) else {
-            return Ok(SignerTrust::None);
-        };
-
-        let is_settled = if user_uuid == self.user_uuid {
-            Some(signer.signature_key == self.signature_key_pair.public)
-        } else {
-            self.pins
-                .pinned_key(&user_uuid)?
-                .map(|pinned| pinned == signer.signature_key.as_ref())
-        };
-
-        Ok(match is_settled {
-            Some(true) => SignerTrust::Pinned,
-            Some(false) => SignerTrust::None,
-            None if vouched_members.iter().any(|member| {
-                member.user_uuid == user_uuid
-                    && member.signature_key == signer.signature_key.as_ref()
-            }) =>
-            {
-                SignerTrust::Vouched
-            }
-            None => SignerTrust::None,
-        })
-    }
-
-    /// [`MlsClient::prune_key_packages`], deleting the key packages that
-    /// expired before `expired_before`, in seconds since the Unix epoch, so a
-    /// test can stand in for the months it takes.
-    pub(crate) fn prune_key_packages_expired_before(
-        &self,
-        expired_before: u64,
-    ) -> Result<u32, MlsError> {
-        // Under the client lock, like every other MLS operation: a join reads
-        // the record of the key package its Welcome was sealed to, then
-        // deletes it.
-        let _client = self.client.lock().map_err(|_| MlsError::LockPoisoned)?;
-
-        let pruned = self.key_packages.prune_expired(expired_before)?;
-
-        // By the same expiration: a record goes only once every key package it
-        // was deleted alongside has gone just now.
-        self.group_states.prune_deleted_groups(expired_before)?;
-
-        Ok(pruned)
-    }
-
-    /// Wires the storage adapters and the mls-rs client together, under
-    /// `profile`.
-    fn assemble(
-        user_uuid: String,
-        store: Arc<dyn MlsStore>,
-        sealing_key: SealingKey,
-        signature_key_pair: SignatureKeyPair,
-        profile: &'static MlsProfile,
-    ) -> Result<Self, MlsError> {
-        let pins = IdentityPinStore::new(store.clone(), sealing_key.clone());
-        let key_packages = SealedKeyPackageStorage::new(store.clone(), sealing_key.clone());
-        let group_states =
-            SealedGroupStateStorage::new(store, sealing_key, &profile.group_state_limits);
-
-        let signing_identity = SigningIdentity::new(
-            credential_for(&user_uuid)?,
-            signature_key_pair.public.clone(),
-        );
-
-        let client = build_client(
-            signing_identity,
-            signature_key_pair.secret.clone(),
-            key_packages.clone(),
-            group_states.clone(),
-            PinningIdentityProvider::new(pins.clone()),
-            profile.key_package_lifetime,
-        );
-
-        Ok(MlsClient {
-            user_uuid,
-            client: Mutex::new(client),
-            signature_key_pair,
-            pins,
-            group_states,
-            key_packages,
-            profile,
-        })
+        self.0.user_uuid()
     }
 }

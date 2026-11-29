@@ -42,9 +42,7 @@ pub mod one_time_expense;
 pub mod storage;
 pub mod types;
 
-use std::time::Duration;
-
-use lidory_crypto_core::mls::group_id::GroupIdScheme;
+use lidory_crypto_core::mls::{MlsProfile, storage::group_state::GroupStateLimits};
 #[cfg(doc)]
 use lidory_crypto_core::signatures::suite::CIPHER_SUITE;
 
@@ -54,8 +52,7 @@ use crate::cryptography::mls::{
     identity::fingerprint::FINGERPRINT_DOMAIN,
     key_package::generate_key_packages::MAX_ONE_TIME_KEY_PACKAGES_PER_PUBLICATION,
     storage::group_state::{
-        COMMIT_ROOM_PER_MEMBER, GroupStateLimits, MAX_GROUP_STATE_LEN,
-        MAX_GROUP_STATE_LEN_PER_MEMBER,
+        COMMIT_ROOM_PER_MEMBER, MAX_GROUP_STATE_LEN, MAX_GROUP_STATE_LEN_PER_MEMBER,
     },
 };
 
@@ -80,30 +77,6 @@ pub const MAX_GROUP_MEMBERS: usize = 100;
 #[uniffi::export]
 pub fn max_group_members() -> u16 {
     MAX_GROUP_MEMBERS as u16
-}
-
-/// What a product sets of how its MLS clients run: how the ids of its groups
-/// are derived and what fingerprints are hashed under, how many members a
-/// group may hold and how much it may store, and how long its key packages
-/// last.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MlsProfile {
-    /// How the id of a group is derived, see [`group_id`].
-    pub group_ids: GroupIdScheme,
-    /// Domain separator of a fingerprint, see
-    /// [`fingerprint`](lidory_crypto_core::signatures::fingerprint::fingerprint).
-    pub fingerprint_domain: &'static [u8],
-    /// The most members a group may hold, and how much a group of them may
-    /// store.
-    pub group_state_limits: GroupStateLimits,
-    /// How long a generated key package stays valid.
-    pub key_package_lifetime: Duration,
-    /// How long the secrets of a key package are kept once it has expired,
-    /// see [`MlsClient::prune_key_packages`](client::MlsClient::prune_key_packages).
-    pub key_package_retention_after_expiry: Duration,
-    /// The most one-time key packages generated for one publication, see
-    /// [`generate_key_packages`](key_package::generate_key_packages::generate_key_packages).
-    pub max_one_time_key_packages_per_publication: u32,
 }
 
 /// How DuckCount's MLS clients run: its group ids and fingerprints, at most

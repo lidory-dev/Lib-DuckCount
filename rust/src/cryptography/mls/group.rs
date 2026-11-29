@@ -75,34 +75,18 @@
 //! of their own still pending cleared as they apply it, and a rejoin that lost
 //! is deleted and made again, see above.
 
-use std::sync::{Mutex, MutexGuard};
-
 use lidory_crypto_core::mls::{
     commit_rule::CommitRule,
-    identity::credential::user_uuid_from,
-    invitation::{pin_invitees, shared_welcome, validate_invitees},
-    storage::identity_pin::IdentityPinStore,
+    group,
     types::{
         AddMembersOutput, ApplicationMessage, InviteeKeyPackage, MemberInfo, ProcessedMessage,
     },
 };
-use lidory_crypto_core::signatures::{error::MlsError, fingerprint::fingerprint};
-use mls_rs::group::proposal::Proposal;
-use mls_rs::group::{
-    ApplicationMessageDescription, CommitEffect, ContentType, ReceivedMessage, Sender,
-};
-use mls_rs::{ExtensionList, Group, MlsMessage, MlsMessageDescription, WireFormat};
-use mls_rs_core::crypto::SignaturePublicKey;
+use lidory_crypto_core::signatures::error::MlsError;
 
 #[cfg(doc)]
 use crate::cryptography::mls::MAX_GROUP_MEMBERS;
-use crate::cryptography::mls::{
-    MlsProfile,
-    config::{DuckCountMlsConfig, with_commit_rule},
-    invitation::welcome_payload_extensions,
-    storage::group_state::{Allowance, with_allowance},
-    types::CommitPolicy,
-};
+use crate::cryptography::mls::{invitation::welcome_payload_extensions, types::CommitPolicy};
 
 /// A group this user belongs to.
 ///
@@ -110,12 +94,8 @@ use crate::cryptography::mls::{
 ///
 /// Operations on one group are serialised: they mutate stored state, and
 /// interleaving them would corrupt it.
-#[derive(uniffi::Object)]
-pub struct MlsGroup {
-    group: Mutex<Group<DuckCountMlsConfig>>,
-    pins: IdentityPinStore,
-    profile: &'static MlsProfile,
-}
+#[derive(uniffi::Object, Debug)]
+pub struct MlsGroup(pub(crate) group::MlsGroup);
 
 #[uniffi::export]
 impl MlsGroup {
@@ -125,7 +105,7 @@ impl MlsGroup {
     ///
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
     pub fn mls_group_id(&self) -> Result<Vec<u8>, MlsError> {
-        Ok(self.locked()?.group_id().to_vec())
+        self.0.mls_group_id()
     }
 
     /// The epoch the group is currently in.
@@ -134,7 +114,7 @@ impl MlsGroup {
     ///
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
     pub fn epoch(&self) -> Result<u64, MlsError> {
-        Ok(self.locked()?.current_epoch())
+        self.0.epoch()
     }
 
     /// The content key of the epoch the group is in: what the group's
@@ -169,7 +149,8 @@ impl MlsGroup {
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
     /// * `MlsError::ProtocolFailed` - If the key cannot be derived.
     pub fn content_key(&self, group_uuid: String) -> Result<Vec<u8>, MlsError> {
-        self.export_secret(CONTENT_KEY_LABEL, group_uuid.as_bytes(), CONTENT_KEY_LEN)
+        self.0
+            .export_secret(CONTENT_KEY_LABEL, group_uuid.as_bytes(), CONTENT_KEY_LEN)
     }
 
     /// The content key of the epoch the pending Commit leads to, see
@@ -203,7 +184,7 @@ impl MlsGroup {
         &self,
         group_uuid: String,
     ) -> Result<Vec<u8>, MlsError> {
-        self.export_secret_after_pending_commit(
+        self.0.export_secret_after_pending_commit(
             CONTENT_KEY_LABEL,
             group_uuid.as_bytes(),
             CONTENT_KEY_LEN,
@@ -220,27 +201,7 @@ impl MlsGroup {
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
     /// * `MlsError::InvalidCredential` - If a member's credential is malformed.
     pub fn members(&self) -> Result<Vec<MemberInfo>, MlsError> {
-        let group = self.locked()?;
-
-        group
-            .roster()
-            .members()
-            .iter()
-            .map(|member| {
-                let user_uuid = user_uuid_from(&member.signing_identity.credential)?;
-                let signature_key = member.signing_identity.signature_key.to_vec();
-
-                Ok(MemberInfo {
-                    fingerprint: fingerprint(
-                        self.profile.fingerprint_domain,
-                        &user_uuid,
-                        &signature_key,
-                    ),
-                    user_uuid,
-                    signature_key,
-                })
-            })
-            .collect()
+        self.0.members()
     }
 
     /// Pins to each of `expected_members` the signature key they hold in this
@@ -265,9 +226,7 @@ impl MlsGroup {
     /// * `MlsError::StorageFailed` - If the host storage fails.
     /// * `MlsError::StorageIntegrityFailed` - If a stored pin fails authentication.
     pub fn pin_members(&self, expected_members: Vec<String>) -> Result<(), MlsError> {
-        let group = self.locked()?;
-
-        pin_peers(&self.pins, &expected_peers(&group, expected_members)?)
+        self.0.pin_members(expected_members)
     }
 
     /// Pins to `user_uuid` the signature key they hold in this group, and
@@ -335,16 +294,7 @@ impl MlsGroup {
     /// * `MlsError::StorageFailed` - If the host storage fails.
     /// * `MlsError::StorageIntegrityFailed` - If a stored pin fails authentication.
     pub fn pin_member(&self, user_uuid: String) -> Result<(), MlsError> {
-        let group = self.locked()?;
-
-        // The one leaf holding it, if any: mls-rs refuses a tree in which two
-        // leaves share an identity.
-        let (_, signature_key) = peers(&group)?
-            .into_iter()
-            .find(|(peer_uuid, _)| *peer_uuid == user_uuid)
-            .ok_or(MlsError::UnexpectedMembers)?;
-
-        self.pins.verify_or_pin(&user_uuid, signature_key.as_ref())
+        self.0.pin_member(user_uuid)
     }
 
     /// Checks each of `expected_members` against the key pinned for them, if
@@ -368,13 +318,7 @@ impl MlsGroup {
     /// * `MlsError::StorageFailed` - If the host storage fails.
     /// * `MlsError::StorageIntegrityFailed` - If a stored pin fails authentication.
     pub fn verify_members(&self, expected_members: Vec<String>) -> Result<(), MlsError> {
-        let group = self.locked()?;
-
-        expected_peers(&group, expected_members)?
-            .iter()
-            .try_for_each(|(user_uuid, signature_key)| {
-                self.pins.verify(user_uuid, signature_key.as_ref())
-            })
+        self.0.verify_members(expected_members)
     }
 
     /// Whether a Commit is waiting to be applied or discarded.
@@ -388,7 +332,7 @@ impl MlsGroup {
     ///
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
     pub fn has_pending_commit(&self) -> Result<bool, MlsError> {
-        Ok(self.locked()?.has_pending_commit())
+        self.0.has_pending_commit()
     }
 
     /// The GroupInfo of the epoch the group is in, for a member who lost their
@@ -425,12 +369,7 @@ impl MlsGroup {
     /// * `MlsError::ProtocolFailed` - If the GroupInfo cannot be built or
     ///   signed.
     pub fn rejoin_group_info(&self) -> Result<Vec<u8>, MlsError> {
-        let group = self.locked()?;
-
-        group
-            .group_info_message_allowing_ext_commit(true)?
-            .to_bytes()
-            .map_err(Into::into)
+        self.0.rejoin_group_info()
     }
 
     /// Adds members to the group.
@@ -478,7 +417,8 @@ impl MlsGroup {
         invitees: Vec<InviteeKeyPackage>,
         welcome_payload: Option<Vec<u8>>,
     ) -> Result<AddMembersOutput, MlsError> {
-        self.add_members_with_extensions(invitees, welcome_payload_extensions(welcome_payload))
+        self.0
+            .add_members_with_extensions(invitees, welcome_payload_extensions(welcome_payload))
     }
 
     /// Removes members from the group.
@@ -506,42 +446,7 @@ impl MlsGroup {
     ///   [`propose_self_remove`](Self::propose_self_remove), not a removal).
     /// * `MlsError::StorageFailed` - If the pending state cannot be stored.
     pub fn remove_members(&self, user_uuids: Vec<String>) -> Result<Vec<u8>, MlsError> {
-        let mut group = self.locked()?;
-
-        // Before anything is built, as in `add_members`: mls-rs would build an
-        // update the host never asked for, and keep it pending.
-        if user_uuids.is_empty() {
-            return Err(MlsError::ProtocolFailed(
-                "A commit removing nobody removes nobody.".to_string(),
-            ));
-        }
-
-        // Indices are resolved up front: the roster cannot be queried once the
-        // commit builder holds a mutable borrow of the group.
-        let indices = user_uuids
-            .iter()
-            .map(|user_uuid| {
-                group
-                    .member_with_identity(user_uuid.as_bytes())
-                    .map(|member| member.index)
-                    .map_err(|_| MlsError::MemberNotFound(user_uuid.clone()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut commit_builder = group.commit_builder();
-
-        for index in indices {
-            commit_builder = commit_builder.remove_member(index)?;
-        }
-
-        let commit_output = commit_builder.build()?;
-
-        // As the group it removes them from, which it is until applied.
-        let member_count = member_count(&group);
-
-        store_within(&mut group, Allowance::BuildingCommit(member_count))?;
-
-        commit_output.commit_message.to_bytes().map_err(Into::into)
+        self.0.remove_members(user_uuids)
     }
 
     /// Rotates this member's own key material.
@@ -571,15 +476,7 @@ impl MlsGroup {
     ///   Commit cannot be built.
     /// * `MlsError::StorageFailed` - If the pending state cannot be stored.
     pub fn update(&self) -> Result<Vec<u8>, MlsError> {
-        let mut group = self.locked()?;
-
-        let commit_output = group.commit(Vec::new())?;
-
-        let member_count = member_count(&group);
-
-        store_within(&mut group, Allowance::BuildingCommit(member_count))?;
-
-        commit_output.commit_message.to_bytes().map_err(Into::into)
+        self.0.update()
     }
 
     /// Proposes this user's own removal from the group.
@@ -612,13 +509,7 @@ impl MlsGroup {
     ///   own removal in this epoch.
     /// * `MlsError::StorageFailed` - If the state cannot be stored.
     pub fn propose_self_remove(&self) -> Result<Vec<u8>, MlsError> {
-        let mut group = self.locked()?;
-
-        let proposal = group.propose_self_remove(Vec::new())?;
-
-        store(&mut group)?;
-
-        proposal.to_bytes().map_err(Into::into)
+        self.0.propose_self_remove()
     }
 
     /// Encrypts a payload for the group.
@@ -645,13 +536,7 @@ impl MlsGroup {
     ///   committed first, or encryption fails.
     /// * `MlsError::StorageFailed` - If the advanced state cannot be stored.
     pub fn encrypt_application_message(&self, payload: Vec<u8>) -> Result<Vec<u8>, MlsError> {
-        let mut group = self.locked()?;
-
-        let message = group.encrypt_application_message(&payload, Vec::new())?;
-
-        store(&mut group)?;
-
-        message.to_bytes().map_err(Into::into)
+        self.0.encrypt_application_message(payload)
     }
 
     /// Processes one message drained from the group's queue.
@@ -782,7 +667,7 @@ impl MlsGroup {
         message: Vec<u8>,
         policy: Option<CommitPolicy>,
     ) -> Result<ProcessedMessage, MlsError> {
-        self.process_incoming_message_with_rule(
+        self.0.process_incoming_message_with_rule(
             message,
             policy.map(|policy| Box::new(policy) as Box<dyn CommitRule>),
         )
@@ -830,41 +715,7 @@ impl MlsGroup {
         &self,
         message: Vec<u8>,
     ) -> Result<ApplicationMessage, MlsError> {
-        let message = MlsMessage::from_bytes(&message).map_err(|_| MlsError::InvalidMessage)?;
-
-        // mls-rs applies a Commit and keeps a Proposal as it reads them, so what
-        // the message is has to be known first. A PrivateMessage names its
-        // content type in the clear, and its content is read as the type named:
-        // a member who labels anything else an application message only sends
-        // an application message, and a relay that relabels one fails its
-        // authentication. This also refuses a PublicMessage, see
-        // `process_incoming_message`.
-        let is_application_message = matches!(
-            message.description(),
-            MlsMessageDescription::PrivateProtocolMessage {
-                content_type: ContentType::Application,
-                ..
-            }
-        );
-
-        if !is_application_message {
-            return Err(MlsError::InvalidMessage);
-        }
-
-        self.change_and_store(|group| {
-            // Only there for the match to be exhaustive, the content being read
-            // as the type checked above. It returns before anything is stored
-            // all the same.
-            let ReceivedMessage::ApplicationMessage(description) =
-                group.process_incoming_message(message)?
-            else {
-                return Err(MlsError::ProtocolFailed(
-                    "An application message was read as something else.".to_string(),
-                ));
-            };
-
-            self.application_message(group, &description)
-        })
+        self.0.read_application_message(message)
     }
 
     /// Applies the pending Commit, after the server accepted it.
@@ -875,14 +726,7 @@ impl MlsGroup {
     /// * `MlsError::ProtocolFailed` - If no Commit is pending.
     /// * `MlsError::StorageFailed` - If the new state cannot be stored.
     pub fn apply_pending_commit(&self) -> Result<(), MlsError> {
-        let mut group = self.locked()?;
-
-        let members_before = member_count(&group);
-
-        group.apply_pending_commit()?;
-        store_applied(&mut group, members_before)?;
-
-        Ok(())
+        self.0.apply_pending_commit()
     }
 
     /// Discards the pending Commit, after the server rejected it.
@@ -894,355 +738,7 @@ impl MlsGroup {
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
     /// * `MlsError::StorageFailed` - If the state cannot be stored.
     pub fn clear_pending_commit(&self) -> Result<(), MlsError> {
-        let mut group = self.locked()?;
-
-        group.clear_pending_commit();
-
-        // As building the Commit was, which this ends. Building it took the
-        // key the Commit is encrypted with, a few hundred bytes the group
-        // keeps, and held to what it may store at rest, a group as full as it
-        // may be would keep its Commit pending for good. It may then be past
-        // that by as much, and refuse what it would store at rest until its
-        // next Commit is applied.
-        let member_count = member_count(&group);
-
-        store_within(&mut group, Allowance::BuildingCommit(member_count))?;
-
-        Ok(())
-    }
-}
-
-/// Deliberately opaque: the group holds the epoch secrets protecting every
-/// message in it, none of which may reach a log.
-impl std::fmt::Debug for MlsGroup {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MlsGroup").finish_non_exhaustive()
-    }
-}
-
-impl MlsGroup {
-    /// Wraps a loaded mls-rs group. `pins` is where [`add_members`](Self::add_members),
-    /// [`pin_members`](Self::pin_members) and [`pin_member`](Self::pin_member)
-    /// record the keys they pin, and `profile` the one of the client that
-    /// loaded it.
-    pub(crate) fn new(
-        group: Group<DuckCountMlsConfig>,
-        pins: IdentityPinStore,
-        profile: &'static MlsProfile,
-    ) -> Self {
-        MlsGroup {
-            group: Mutex::new(group),
-            pins,
-            profile,
-        }
-    }
-
-    /// What the MLS exporter derives in the epoch the group is in (RFC 9420,
-    /// section 8.5): `len` bytes under `label`, with `context`. Every member
-    /// in the epoch derives the same secret, and what is exported under one
-    /// label is independent of what is exported under any other.
-    ///
-    /// # Errors
-    ///
-    /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
-    /// * `MlsError::ProtocolFailed` - If the secret cannot be derived.
-    pub fn export_secret(
-        &self,
-        label: &[u8],
-        context: &[u8],
-        len: usize,
-    ) -> Result<Vec<u8>, MlsError> {
-        let group = self.locked()?;
-
-        exported_secret(&group, label, context, len)
-    }
-
-    /// [`export_secret`](Self::export_secret) in the epoch the pending Commit
-    /// leads to, derived from a copy of the group with the Commit applied,
-    /// which is dropped once the secret is read: nothing is stored, and the
-    /// Commit stays pending.
-    ///
-    /// # Errors
-    ///
-    /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
-    /// * `MlsError::ProtocolFailed` - If no Commit is pending, or the secret
-    ///   cannot be derived.
-    /// * `MlsError::StorageFailed` - If the host storage fails as the epochs
-    ///   the group retains are looked up, which applying the Commit does.
-    pub fn export_secret_after_pending_commit(
-        &self,
-        label: &[u8],
-        context: &[u8],
-        len: usize,
-    ) -> Result<Vec<u8>, MlsError> {
-        // mls-rs keeps what applying a Commit writes, the record of the epoch
-        // it ends above all, in the group until the group is written to
-        // storage, which the copy never is.
-        let mut next = self.locked()?.clone();
-
-        next.apply_pending_commit()?;
-
-        exported_secret(&next, label, context, len)
-    }
-
-    /// [`add_members`](Self::add_members), handing the new members
-    /// `group_info_extensions` in the GroupInfo their Welcome carries rather
-    /// than DuckCount's payload. The members already in the group can read
-    /// them too.
-    ///
-    /// # Errors
-    ///
-    /// As [`add_members`](Self::add_members), and:
-    ///
-    /// * `MlsError::ProtocolFailed` - If `group_info_extensions` holds one of
-    ///   the type a group's nonce travels in, see
-    ///   [`GroupIdScheme::check_group_info_extensions`](lidory_crypto_core::mls::group_id::GroupIdScheme::check_group_info_extensions).
-    ///   Nothing is built.
-    pub fn add_members_with_extensions(
-        &self,
-        invitees: Vec<InviteeKeyPackage>,
-        group_info_extensions: ExtensionList,
-    ) -> Result<AddMembersOutput, MlsError> {
-        let mut group = self.locked()?;
-
-        // Before anything is built: refused once built, the Commit would stay
-        // pending in memory, and stop this group making any other.
-        if invitees.is_empty() {
-            return Err(MlsError::ProtocolFailed(
-                "A commit adding nobody produces no Welcome.".to_string(),
-            ));
-        }
-
-        self.profile
-            .group_ids
-            .check_group_info_extensions(&group_info_extensions)?;
-
-        // mls-rs commits every proposal held for the epoch along with the
-        // invitees, and any member can have proposed adding somebody: the
-        // Commit would add them too, uncounted, and the Welcome open for them.
-        if group
-            .get_cached_proposals()
-            .iter()
-            .any(|cached| matches!(cached.proposal(), Proposal::Add(_)))
-        {
-            return Err(MlsError::UnexpectedMembers);
-        }
-
-        let member_count = member_count(&group) + invitees.len();
-
-        if member_count > self.profile.group_state_limits.max_members {
-            return Err(MlsError::TooManyMembers);
-        }
-
-        let invitees = validate_invitees(invitees)?;
-
-        let mut commit_builder = group
-            .commit_builder()
-            .set_group_info_ext(group_info_extensions);
-
-        for invitee in &invitees {
-            commit_builder = commit_builder.add_member(invitee.key_package.clone())?;
-        }
-
-        let commit_output = commit_builder.build()?;
-
-        // Checked before anything is persisted, as in `MlsClient::create_group`.
-        let welcome = shared_welcome(&commit_output.welcome_messages, &invitees)?;
-
-        pin_invitees(&self.pins, &invitees)?;
-
-        // As the group the Commit makes: the state it keeps pending is that
-        // group's, beside the one it is now.
-        store_within(&mut group, Allowance::BuildingCommit(member_count))?;
-
-        Ok(AddMembersOutput {
-            commit: commit_output.commit_message.to_bytes()?,
-            welcome,
-        })
-    }
-
-    /// [`process_incoming_message`](Self::process_incoming_message), holding
-    /// the group to `rule` rather than to a [`CommitPolicy`].
-    ///
-    /// With a rule, every Proposal is refused, a member's Commit from within
-    /// the group is taken as the rule judges it, see
-    /// [`CommitRule::judge_member_commit`], and a Commit from outside the
-    /// group only as a member's resync of their own leaf, where the rule
-    /// allows one, see [`CommitRule::allows_resync`]. Without one, any
-    /// member's Commit is applied and their Proposals kept, and nothing from
-    /// outside the group is taken.
-    ///
-    /// # Errors
-    ///
-    /// As [`process_incoming_message`](Self::process_incoming_message), with
-    /// `rule` for `policy`, and any error the rule refuses a Commit with.
-    pub fn process_incoming_message_with_rule(
-        &self,
-        message: Vec<u8>,
-        rule: Option<Box<dyn CommitRule>>,
-    ) -> Result<ProcessedMessage, MlsError> {
-        let message = MlsMessage::from_bytes(&message).map_err(|_| MlsError::InvalidMessage)?;
-
-        // Members encrypt their commits and proposals as well as their application
-        // messages (see `mls_rules` in config.rs), so one never sends a PublicMessage.
-        // What arrives as one comes from outside the group: mls-rs takes in an Add
-        // proposal from a would-be member, signed by nothing but the key package it
-        // carries and needing only the group id and epoch, which travel in the clear.
-        // Kept pending, it would stop the group sending anything until committed.
-        //
-        // But for a Commit from outside the group, which RFC 9420 has travel as a
-        // PublicMessage: a member coming back after a log-out took their state
-        // rejoins with one, see `MlsClient::rejoin_group`. It is let through where a
-        // rule is held alone, as for a group the DuckCount API holds, and nothing is
-        // then taken from outside the group but a member's resync of their own leaf,
-        // see `allows_rejoin` in config.rs. A channel or a contact request, whose
-        // members never change, takes none.
-        let is_external_commit = matches!(
-            message.description(),
-            MlsMessageDescription::PublicProtocolMessage {
-                content_type: ContentType::Commit,
-                sender: Sender::NewMemberCommit,
-                ..
-            }
-        );
-
-        if message.wire_format() != WireFormat::PrivateMessage
-            && !(rule.is_some() && is_external_commit)
-        {
-            return Err(MlsError::InvalidMessage);
-        }
-
-        let refuses_proposals = rule.is_some();
-
-        self.change_and_store(|group| {
-            let received = with_commit_rule(rule, || group.process_incoming_message(message))?;
-
-            let processed = match received {
-                ReceivedMessage::ApplicationMessage(description) => {
-                    let read = self.application_message(group, &description)?;
-
-                    ProcessedMessage::ApplicationMessage {
-                        sender_user_uuid: read.sender_user_uuid,
-                        payload: read.payload,
-                        is_sender_pinned: read.is_sender_pinned,
-                    }
-                }
-                ReceivedMessage::Commit(description) => ProcessedMessage::Commit {
-                    // Read once mls-rs has processed the Commit, from the leaf
-                    // it was sent from, which is still the committer's: mls-rs
-                    // refuses a Commit removing its own committer, and lets a
-                    // member's leaf pass to nobody else, see `valid_successor`
-                    // in `pinning_provider.rs`. A member rejoining from outside
-                    // the group is read from the leaf they took, which mls-rs
-                    // names as the one the Commit was sent from.
-                    committer_user_uuid: Self::member_uuid(group, description.committer),
-                    epoch: group.current_epoch(),
-                    removed_self: matches!(description.effect, CommitEffect::Removed { .. }),
-                },
-                ReceivedMessage::Proposal(_) if refuses_proposals => {
-                    return Err(MlsError::UnauthorizedChange);
-                }
-                ReceivedMessage::Proposal(description) => ProcessedMessage::Proposal {
-                    sender_user_uuid: match description.sender {
-                        mls_rs::group::ProposalSender::Member(index) => {
-                            Self::member_uuid(group, index)
-                        }
-                        _ => None,
-                    },
-                },
-                _ => ProcessedMessage::Ignored,
-            };
-
-            Ok(processed)
-        })
-    }
-
-    /// Runs `change` on the group and stores what it did, leaving the group as
-    /// it was, in memory as in storage, when the change fails or is refused
-    /// for its size.
-    ///
-    /// mls-rs advances the group as it reads, keys skipped included, before
-    /// anything is stored. Left in memory, a change that was not stored would
-    /// be stored by whichever operation comes next, or, refused for its size,
-    /// make that one fail as well. Any other storage failure keeps the change
-    /// in memory, as storage may hold part of it already: epoch records are
-    /// written before the state.
-    fn change_and_store<T>(
-        &self,
-        change: impl FnOnce(&mut Group<DuckCountMlsConfig>) -> Result<T, MlsError>,
-    ) -> Result<T, MlsError> {
-        let mut group = self.locked()?;
-
-        let before = group.clone();
-        let members_before = member_count(&group);
-
-        let value = match change(&mut group) {
-            Ok(value) => value,
-            Err(error) => {
-                *group = before;
-
-                return Err(error);
-            }
-        };
-
-        // A message read changes no member, and a Commit applied is stored
-        // as the larger group, the one it ends or the one it makes.
-        match store_applied(&mut group, members_before) {
-            Ok(()) => Ok(value),
-            Err(error) => {
-                // Refused before anything was written.
-                if matches!(error, MlsError::GroupStateTooLarge) {
-                    *group = before;
-                }
-
-                Err(error)
-            }
-        }
-    }
-
-    /// The application message `description` describes, with who sent it.
-    fn application_message(
-        &self,
-        group: &Group<DuckCountMlsConfig>,
-        description: &ApplicationMessageDescription,
-    ) -> Result<ApplicationMessage, MlsError> {
-        let sender = group
-            .member_at_index(description.sender_index)
-            .ok_or_else(|| {
-                MlsError::ProtocolFailed(
-                    "An application message came from an unknown member.".to_string(),
-                )
-            })?;
-
-        let sender_user_uuid = user_uuid_from(&sender.signing_identity.credential)?;
-
-        let is_sender_pinned = self.pins.pinned_key(&sender_user_uuid)?.as_deref()
-            == Some(sender.signing_identity.signature_key.as_ref());
-
-        Ok(ApplicationMessage {
-            sender_user_uuid,
-            payload: description.data().to_vec(),
-            is_sender_pinned,
-        })
-    }
-
-    /// Takes the group lock.
-    fn locked(&self) -> Result<MutexGuard<'_, Group<DuckCountMlsConfig>>, MlsError> {
-        self.group.lock().map_err(|_| MlsError::LockPoisoned)
-    }
-
-    /// The group's GroupInfo, tree included, for a test to play somebody outside it with.
-    #[cfg(test)]
-    pub(crate) fn group_info(&self) -> MlsMessage {
-        self.locked().unwrap().group_info_message(true).unwrap()
-    }
-
-    /// Resolves a leaf index to the user UUID at that position, if anyone is
-    /// there.
-    fn member_uuid(group: &Group<DuckCountMlsConfig>, index: u32) -> Option<String> {
-        group
-            .member_at_index(index)
-            .and_then(|member| user_uuid_from(&member.signing_identity.credential).ok())
+        self.0.clear_pending_commit()
     }
 }
 
@@ -1257,147 +753,3 @@ const CONTENT_KEY_LABEL: &[u8] = b"DuckCount 1.0 Group content key";
 /// The length of a content key, in bytes: a 256-bit key, for the AEAD the
 /// group's information and expenses are sealed with.
 const CONTENT_KEY_LEN: usize = 32;
-
-/// What the MLS exporter derives in the epoch `group` is in, see
-/// [`MlsGroup::export_secret`].
-///
-/// # Errors
-///
-/// * `MlsError::ProtocolFailed` - If the secret cannot be derived.
-fn exported_secret(
-    group: &Group<DuckCountMlsConfig>,
-    label: &[u8],
-    context: &[u8],
-    len: usize,
-) -> Result<Vec<u8>, MlsError> {
-    let secret = group.export_secret(label, context, len)?;
-
-    Ok(secret.as_bytes().to_vec())
-}
-
-/// Stores `group` at rest, holding it to what a group of the members it has
-/// may store but as it builds a Commit, see
-/// [`GroupStateLimits::max_len_at_rest`](crate::cryptography::mls::storage::group_state::GroupStateLimits::max_len_at_rest).
-///
-/// A group holding a pending Commit is held to it too, the Commit included:
-/// an addition many times the group's size, or any Commit of a large group,
-/// may leave no room for what reading or sending a message stores meanwhile,
-/// which is then refused until the Commit is applied or discarded.
-///
-/// # Errors
-///
-/// * `MlsError::GroupStateTooLarge` - If the group is past what it may store.
-/// * `MlsError::StorageFailed` - If the host storage fails.
-pub(crate) fn store(group: &mut Group<DuckCountMlsConfig>) -> Result<(), MlsError> {
-    let member_count = member_count(group);
-
-    store_within(group, Allowance::AtRest(member_count))
-}
-
-/// Stores `group` at rest once a Commit was applied to it, or could have
-/// been, holding it to what the larger of the group of `members_before`
-/// members and the group it is now may store.
-///
-/// The record of the epoch a Commit ends goes with it, holding what the group
-/// took in as it was then, see
-/// [`GroupStateLimits::max_len_at_rest`](crate::cryptography::mls::storage::group_state::GroupStateLimits::max_len_at_rest).
-///
-/// # Errors
-///
-/// * `MlsError::GroupStateTooLarge` - If the group is past what it may store.
-/// * `MlsError::StorageFailed` - If the host storage fails.
-fn store_applied(
-    group: &mut Group<DuckCountMlsConfig>,
-    members_before: usize,
-) -> Result<(), MlsError> {
-    let member_count = members_before.max(member_count(group));
-
-    store_within(group, Allowance::AtRest(member_count))
-}
-
-/// Stores `group`, holding it to `allowance`.
-///
-/// # Errors
-///
-/// * `MlsError::GroupStateTooLarge` - If the group is past what it may store.
-/// * `MlsError::StorageFailed` - If the host storage fails.
-fn store_within(
-    group: &mut Group<DuckCountMlsConfig>,
-    allowance: Allowance,
-) -> Result<(), MlsError> {
-    with_allowance(allowance, || group.write_to_storage()).map_err(Into::into)
-}
-
-/// How many members `group` holds, in the epoch it is in.
-fn member_count(group: &Group<DuckCountMlsConfig>) -> usize {
-    group.roster().members_iter().count()
-}
-
-/// The members of `group` other than this user, with their signature keys,
-/// sorted by user UUID.
-///
-/// # Errors
-///
-/// * `MlsError::InvalidCredential` - If a member's credential is malformed.
-pub(crate) fn peers(
-    group: &Group<DuckCountMlsConfig>,
-) -> Result<Vec<(String, SignaturePublicKey)>, MlsError> {
-    let mut peers = Vec::new();
-
-    for member in group.roster().members() {
-        if member.index != group.current_member_index() {
-            let user_uuid = user_uuid_from(&member.signing_identity.credential)?;
-
-            peers.push((user_uuid, member.signing_identity.signature_key));
-        }
-    }
-
-    peers.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-
-    Ok(peers)
-}
-
-/// The members of `group` other than this user, with their signature keys,
-/// provided they are exactly `expected_members`.
-///
-/// Comparing sorted lists is exact because mls-rs refuses a tree in which two
-/// leaves share an identity, so each UUID appears on the roster once.
-///
-/// # Errors
-///
-/// * `MlsError::UnexpectedMembers` - If the members differ from the expected ones.
-/// * `MlsError::InvalidCredential` - If a member's credential is malformed.
-pub(crate) fn expected_peers(
-    group: &Group<DuckCountMlsConfig>,
-    mut expected_members: Vec<String>,
-) -> Result<Vec<(String, SignaturePublicKey)>, MlsError> {
-    let peers = peers(group)?;
-
-    expected_members.sort_unstable();
-
-    if !peers
-        .iter()
-        .map(|(user_uuid, _)| user_uuid)
-        .eq(&expected_members)
-    {
-        return Err(MlsError::UnexpectedMembers);
-    }
-
-    Ok(peers)
-}
-
-/// Pins each of `peers` to the signature key paired with them.
-///
-/// # Errors
-///
-/// * `MlsError::IdentityKeyMismatch` - If a different key is pinned for one of them.
-/// * `MlsError::StorageFailed` - If the host storage fails.
-/// * `MlsError::StorageIntegrityFailed` - If a stored pin fails authentication.
-pub(crate) fn pin_peers(
-    pins: &IdentityPinStore,
-    peers: &[(String, SignaturePublicKey)],
-) -> Result<(), MlsError> {
-    peers.iter().try_for_each(|(user_uuid, signature_key)| {
-        pins.verify_or_pin(user_uuid, signature_key.as_ref())
-    })
-}

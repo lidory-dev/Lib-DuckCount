@@ -72,7 +72,7 @@ impl CommitRule for CommitPolicy {
 ///
 /// The update path every Commit carries gives its committer a new leaf, which
 /// has to name them and hold the signature key their leaf had, see
-/// [`check_member_committer_leaf`](crate::cryptography::mls::config::check_member_committer_leaf).
+/// `check_member_committer_leaf` in lidory-crypto-core's `mls::config`.
 ///
 /// # Errors
 ///
