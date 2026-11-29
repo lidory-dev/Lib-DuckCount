@@ -15,19 +15,18 @@
 //! signer's UUID signed, a signature holds for the user it was made as and
 //! nobody else, whichever key it is checked under.
 //!
-//! [`one_time_expense`]: super::one_time_expense
-//! [`group_information`]: super::group_information
-//! [`group_expense`]: super::group_expense
+//! [`one_time_expense`]: crate::cryptography::mls::one_time_expense
+//! [`group_information`]: crate::cryptography::mls::group_information
+//! [`group_expense`]: crate::cryptography::mls::group_expense
 
-use mls_rs::CipherSuiteProvider;
 use mls_rs_codec::{MlsEncode, MlsSize};
-use mls_rs_core::crypto::{SignaturePublicKey, SignatureSecretKey};
+use mls_rs_core::crypto::{CipherSuiteProvider, SignaturePublicKey, SignatureSecretKey};
 
-use crate::cryptography::mls::{MlsError, config::cipher_suite_provider};
+use crate::cryptography::signatures::{error::MlsError, suite::cipher_suite_provider};
 
 /// The bytes a signature is made over: `signer_uuid` and `signed`, wrapped in a
 /// `SignContent` labelled `label`.
-pub(crate) fn labelled(
+pub fn labelled(
     label: &[u8],
     signer_uuid: &str,
     signed: &impl MlsEncode,
@@ -48,7 +47,7 @@ pub(crate) fn labelled(
 ///
 /// * `MlsError::ProtocolFailed` - If the cipher suite is unavailable or the
 ///   signing fails.
-pub(crate) fn sign(secret_key: &SignatureSecretKey, signed: &[u8]) -> Result<Vec<u8>, MlsError> {
+pub fn sign(secret_key: &SignatureSecretKey, signed: &[u8]) -> Result<Vec<u8>, MlsError> {
     cipher_suite_provider()?
         .sign(secret_key, signed)
         .map_err(|error| MlsError::ProtocolFailed(error.to_string()))
@@ -56,7 +55,7 @@ pub(crate) fn sign(secret_key: &SignatureSecretKey, signed: &[u8]) -> Result<Vec
 
 /// Whether `signature` is over `signed`, as [`labelled`] built it, made with
 /// the private half of `signature_key`.
-pub(crate) fn verifies(signature_key: Vec<u8>, signature: &[u8], signed: &[u8]) -> bool {
+pub fn verifies(signature_key: Vec<u8>, signature: &[u8], signed: &[u8]) -> bool {
     let Ok(cipher_suite_provider) = cipher_suite_provider() else {
         return false;
     };
@@ -64,6 +63,43 @@ pub(crate) fn verifies(signature_key: Vec<u8>, signature: &[u8], signed: &[u8]) 
     cipher_suite_provider
         .verify(&SignaturePublicKey::new(signature_key), signature, signed)
         .is_ok()
+}
+
+/// Signs `signed` as `signer_uuid`, whose signature private key is
+/// `secret_key`, under `label`: [`sign`] over what [`labelled`] builds.
+///
+/// # Errors
+///
+/// * `MlsError::ProtocolFailed` - If `signed` cannot be encoded, the cipher
+///   suite is unavailable or the signing fails.
+pub fn sign_labelled(
+    secret_key: &SignatureSecretKey,
+    label: &[u8],
+    signer_uuid: &str,
+    signed: &impl MlsEncode,
+) -> Result<Vec<u8>, MlsError> {
+    let signed = labelled(label, signer_uuid, signed)
+        .map_err(|error| MlsError::ProtocolFailed(error.to_string()))?;
+
+    sign(secret_key, &signed)
+}
+
+/// Whether `signature` is `signer_uuid`'s signature over `signed` under
+/// `label`, made with the private half of `signature_key`, as
+/// [`sign_labelled`] makes it. `signed` that cannot be encoded verifies
+/// nothing.
+pub fn verify_labelled(
+    label: &[u8],
+    signer_uuid: &str,
+    signed: &impl MlsEncode,
+    signature_key: Vec<u8>,
+    signature: &[u8],
+) -> bool {
+    let Ok(signed) = labelled(label, signer_uuid, signed) else {
+        return false;
+    };
+
+    verifies(signature_key, signature, &signed)
 }
 
 /// `SignContent` from RFC 9420, section 5.1.2.

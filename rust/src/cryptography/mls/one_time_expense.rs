@@ -30,12 +30,9 @@
 //! mark's or the other way round.
 
 use mls_rs_codec::{MlsEncode, MlsSize};
-use mls_rs_core::crypto::SignatureSecretKey;
 
-use crate::cryptography::mls::{
-    MlsError,
-    sign_content::{self, labelled},
-};
+use crate::cryptography::mls::{MlsError, client::MlsClient};
+use crate::cryptography::signatures::sign_content;
 
 /// The `SignContent` label of a one-time expense signature.
 pub(crate) const LABEL: &[u8] = b"DuckCount 1.0 OneTimeExpense";
@@ -108,11 +105,13 @@ pub fn verify_one_time_expense(
     manifest: OneTimeExpenseManifest,
     signature: Vec<u8>,
 ) -> bool {
-    let Ok(signed) = to_be_signed(&creditor_uuid, manifest) else {
-        return false;
-    };
-
-    sign_content::verifies(creditor_signature_key, &signature, &signed)
+    sign_content::verify_labelled(
+        LABEL,
+        &creditor_uuid,
+        &in_signed_order(manifest),
+        creditor_signature_key,
+        &signature,
+    )
 }
 
 /// Whether `signature` is `creditor_uuid`'s signature over `mark`, made with
@@ -131,56 +130,46 @@ pub fn verify_one_time_expense_settled_mark(
     mark: OneTimeExpenseSettledMark,
     signature: Vec<u8>,
 ) -> bool {
-    let Ok(signed) = labelled(SETTLED_MARK_LABEL, &creditor_uuid, &mark) else {
-        return false;
-    };
-
-    sign_content::verifies(creditor_signature_key, &signature, &signed)
+    sign_content::verify_labelled(
+        SETTLED_MARK_LABEL,
+        &creditor_uuid,
+        &mark,
+        creditor_signature_key,
+        &signature,
+    )
 }
 
-/// Signs `manifest` as `creditor_uuid`, whose MLS signature private key is
-/// `secret_key`.
+/// Signs `manifest` as the user of `client`, its creditor.
 ///
 /// # Errors
 ///
 /// * `MlsError::ProtocolFailed` - If the manifest cannot be encoded or signed.
 pub(crate) fn sign(
-    secret_key: &SignatureSecretKey,
-    creditor_uuid: &str,
+    client: &MlsClient,
     manifest: OneTimeExpenseManifest,
 ) -> Result<Vec<u8>, MlsError> {
-    let signed = to_be_signed(creditor_uuid, manifest)
-        .map_err(|error| MlsError::ProtocolFailed(error.to_string()))?;
-
-    sign_content::sign(secret_key, &signed)
+    client.sign_labelled(LABEL, &in_signed_order(manifest))
 }
 
-/// Signs `mark` as `creditor_uuid`, whose MLS signature private key is
-/// `secret_key`.
+/// Signs `mark` as the user of `client`, the creditor of the expense it is
+/// about.
 ///
 /// # Errors
 ///
 /// * `MlsError::ProtocolFailed` - If the mark cannot be encoded or signed.
 pub(crate) fn sign_settled_mark(
-    secret_key: &SignatureSecretKey,
-    creditor_uuid: &str,
+    client: &MlsClient,
     mark: OneTimeExpenseSettledMark,
 ) -> Result<Vec<u8>, MlsError> {
-    let signed = labelled(SETTLED_MARK_LABEL, creditor_uuid, &mark)
-        .map_err(|error| MlsError::ProtocolFailed(error.to_string()))?;
-
-    sign_content::sign(secret_key, &signed)
+    client.sign_labelled(SETTLED_MARK_LABEL, &mark)
 }
 
-/// The bytes a signature is made over: the creditor and the manifest, with the
-/// beneficiaries in UUID order, wrapped in a labelled `SignContent`.
-fn to_be_signed(
-    creditor_uuid: &str,
-    mut manifest: OneTimeExpenseManifest,
-) -> Result<Vec<u8>, mls_rs_codec::Error> {
+/// The manifest a signature is made over, under [`LABEL`]: `manifest`, with
+/// the beneficiaries in UUID order.
+pub(crate) fn in_signed_order(mut manifest: OneTimeExpenseManifest) -> OneTimeExpenseManifest {
     manifest
         .beneficiaries
         .sort_by(|first, second| first.user_uuid.cmp(&second.user_uuid));
 
-    labelled(LABEL, creditor_uuid, &manifest)
+    manifest
 }

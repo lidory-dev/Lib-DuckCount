@@ -15,9 +15,10 @@ use mls_rs::time::MlsTime;
 use mls_rs::{Extension, ExtensionList, MlsMessage};
 
 use crate::cryptography::mls::{
-    CIPHER_SUITE, MlsError, config::cipher_suite_provider, identity::credential::user_uuid_from,
-    storage::identity_pin::IdentityPinStore, types::InviteeKeyPackage,
+    MlsError, identity::credential::user_uuid_from, storage::identity_pin::IdentityPinStore,
+    types::InviteeKeyPackage,
 };
+use crate::cryptography::signatures::suite::{CIPHER_SUITE, cipher_suite_provider};
 
 /// The GroupInfo extension a Welcome carries the host's payload in, see
 /// [`MlsClient::create_group`].

@@ -23,11 +23,12 @@ mod tests {
     use uuid::Uuid;
 
     use crate::cryptography::mls::client::MlsClient;
-    use crate::cryptography::mls::config::{crypto_provider, mls_rules};
+    use crate::cryptography::mls::config::mls_rules;
     use crate::cryptography::mls::storage::group_state::with_limits_outside_tests;
     use crate::cryptography::mls::storage::{MlsNamespace, MlsStore, MlsStoreError};
     use crate::cryptography::mls::types::InviteeKeyPackage;
     use crate::cryptography::mls::{CIPHER_SUITE, MAX_GROUP_MEMBERS};
+    use crate::cryptography::signatures::suite::crypto_provider;
 
     // The DuckCount API's caps, each the most characters the field may hold as
     // it sits in the request's JSON, Base64 or the envelope's own JSON. They

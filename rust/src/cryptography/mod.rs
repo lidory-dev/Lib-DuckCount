@@ -8,6 +8,7 @@ pub mod one_time_expense_id;
 pub mod password;
 pub mod profile;
 pub mod serializers;
+pub mod signatures;
 pub mod username;
 
 mod tests;

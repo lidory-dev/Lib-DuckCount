@@ -12,9 +12,9 @@ use mls_rs_core::crypto::{SignaturePublicKey, SignatureSecretKey};
 
 use crate::cryptography::mls::{
     MlsError,
-    config::generate_signature_key_pair,
     storage::{MlsNamespace, MlsStore, sealed_record::SealingKey},
 };
+use crate::cryptography::signatures::suite::generate_signature_key_pair;
 
 /// A signature key pair as held in storage.
 pub struct SignatureKeyPair {

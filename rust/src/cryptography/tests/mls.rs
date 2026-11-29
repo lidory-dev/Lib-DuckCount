@@ -47,9 +47,7 @@ mod tests {
     use crate::cryptography::mls::group_information::{
         self, GroupInformation, verify_group_information,
     };
-    use crate::cryptography::mls::identity::fingerprint::{
-        FINGERPRINT_DOMAIN, fingerprint, safety_number,
-    };
+    use crate::cryptography::mls::identity::fingerprint::FINGERPRINT_DOMAIN;
     use crate::cryptography::mls::invitation::{
         WELCOME_PAYLOAD_EXTENSION, welcome_payload, welcome_payload_extensions,
     };
@@ -57,7 +55,6 @@ mod tests {
         self, OneTimeExpenseBeneficiary, OneTimeExpenseManifest, OneTimeExpenseSettledMark,
         SealedValue, verify_one_time_expense, verify_one_time_expense_settled_mark,
     };
-    use crate::cryptography::mls::sign_content::{self, labelled};
     use crate::cryptography::mls::storage::group_state::{
         GroupStateLimits, with_limits_outside_tests,
     };
@@ -69,6 +66,9 @@ mod tests {
     use crate::cryptography::mls::{
         CIPHER_SUITE, DUCKCOUNT_MLS, MAX_GROUP_MEMBERS, MlsError, MlsProfile, max_group_members,
     };
+    use crate::cryptography::signatures::fingerprint::{fingerprint, safety_number};
+    use crate::cryptography::signatures::sign_content::{self, labelled, verify_labelled};
+    use crate::cryptography::signatures::suite::{crypto_provider, generate_signature_key_pair};
     use crate::cryptography::tests::{from_hex, to_hex};
 
     const SECRET: &[u8] = b"&eHml-C_AFyWdylXLd50";
@@ -1256,7 +1256,7 @@ mod tests {
         // would be an `IdentityKeyMismatch` on Alice's device, which waits on
         // it, and a `ProtocolFailed` on Bob's, which refuses it for good, and
         // Alice would never replace it.
-        let crypto_provider = crate::cryptography::mls::config::crypto_provider();
+        let crypto_provider = crypto_provider();
         let cipher_suite_provider = crypto_provider.cipher_suite_provider(CIPHER_SUITE).unwrap();
 
         let leaf_changes = [
@@ -1364,6 +1364,93 @@ mod tests {
                 exported.as_bytes()
             );
         }
+    }
+
+    /// A group exports what the MLS exporter derives under whatever label,
+    /// context and length it is asked for, the content key being the one
+    /// under DuckCount's label, the group's UUID and 32 bytes.
+    #[test]
+    fn test_a_group_exports_what_the_mls_exporter_derives_under_any_label() {
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+
+        let group = establish_group_with_mallory(&alice, &bob, 0, true);
+        let group_uuid = group.group_uuid.as_bytes();
+
+        let exported = group
+            .mallory_group
+            .export_secret(b"test label", b"test context", 16)
+            .unwrap();
+
+        for member_group in [&group.alice_group, &group.bob_group] {
+            assert_eq!(
+                member_group
+                    .export_secret(b"test label", b"test context", 16)
+                    .unwrap(),
+                exported.as_bytes()
+            );
+            assert_eq!(
+                member_group
+                    .export_secret(b"DuckCount 1.0 Group content key", group_uuid, 32)
+                    .unwrap(),
+                member_group.content_key(group.group_uuid.clone()).unwrap()
+            );
+        }
+    }
+
+    /// What a group exports after its pending Commit is what it exports once
+    /// the Commit is applied, the content key being the one under DuckCount's
+    /// label, the group's UUID and 32 bytes.
+    #[test]
+    fn test_a_group_exports_after_a_pending_commit_what_it_exports_once_it_is_applied() {
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+        let carol = TestUser::new();
+
+        let group_uuid = new_group_uuid();
+        let groups = establish_group_as(&group_uuid, &alice, &[&bob, &carol]);
+        let alice_group = &groups[0];
+
+        let current = alice_group
+            .export_secret(b"test label", b"test context", 16)
+            .unwrap();
+
+        alice_group
+            .remove_members(vec![carol.uuid.clone()])
+            .unwrap();
+
+        let next = alice_group
+            .export_secret_after_pending_commit(b"test label", b"test context", 16)
+            .unwrap();
+
+        assert_ne!(next, current);
+        assert_eq!(
+            alice_group
+                .export_secret_after_pending_commit(
+                    b"DuckCount 1.0 Group content key",
+                    group_uuid.as_bytes(),
+                    32,
+                )
+                .unwrap(),
+            alice_group
+                .content_key_after_pending_commit(group_uuid.clone())
+                .unwrap()
+        );
+        assert_eq!(
+            alice_group
+                .export_secret(b"test label", b"test context", 16)
+                .unwrap(),
+            current
+        );
+
+        accept(alice_group);
+
+        assert_eq!(
+            alice_group
+                .export_secret(b"test label", b"test context", 16)
+                .unwrap(),
+            next
+        );
     }
 
     #[test]
@@ -2699,7 +2786,7 @@ mod tests {
 
         let groups = establish_group(&alice, &[&bob]);
 
-        let crypto_provider = crate::cryptography::mls::config::crypto_provider();
+        let crypto_provider = crypto_provider();
         let cipher_suite_provider = crypto_provider.cipher_suite_provider(CIPHER_SUITE).unwrap();
         let (secret, public) = cipher_suite_provider.signature_key_generate().unwrap();
 
@@ -3270,7 +3357,7 @@ mod tests {
         user_uuid: String,
         group_states: impl GroupStateStorage + Clone + 'static,
     ) -> Client<impl MlsConfig> {
-        let crypto_provider = crate::cryptography::mls::config::crypto_provider();
+        let crypto_provider = crypto_provider();
         let cipher_suite_provider = crypto_provider.cipher_suite_provider(CIPHER_SUITE).unwrap();
         let (secret, public) = cipher_suite_provider.signature_key_generate().unwrap();
 
@@ -5220,6 +5307,55 @@ mod tests {
         assert!(!verifies(signed_under(group_expense::LABEL, &deletion)));
     }
 
+    /// A client signs under whatever label it is given, as its user and with
+    /// the key its peers pin for them, and the signature verifies under that
+    /// label, that user and that key alone.
+    #[test]
+    fn test_a_client_signs_under_any_label_as_its_user() {
+        let signed = b"test value".to_vec();
+
+        let signature = known_signer(TestStore::new())
+            .sign_labelled(b"test label", &signed)
+            .unwrap();
+
+        assert_eq!(signature, signed_under(b"test label", &signed));
+
+        let verifies = |label: &[u8], signer_uuid: &str, signed: &Vec<u8>, signature_key| {
+            verify_labelled(label, signer_uuid, signed, signature_key, &signature)
+        };
+
+        assert!(verifies(
+            b"test label",
+            SIGNER_UUID,
+            &signed,
+            from_hex(SIGNATURE_PUBLIC_KEY)
+        ));
+        assert!(!verifies(
+            b"another label",
+            SIGNER_UUID,
+            &signed,
+            from_hex(SIGNATURE_PUBLIC_KEY)
+        ));
+        assert!(!verifies(
+            b"test label",
+            "fedcba98-7654-4321-8fed-cba987654321",
+            &signed,
+            from_hex(SIGNATURE_PUBLIC_KEY)
+        ));
+        assert!(!verifies(
+            b"test label",
+            SIGNER_UUID,
+            &b"another value".to_vec(),
+            from_hex(SIGNATURE_PUBLIC_KEY)
+        ));
+        assert!(!verifies(
+            b"test label",
+            SIGNER_UUID,
+            &signed,
+            generate_signature_key_pair().unwrap().1.to_vec()
+        ));
+    }
+
     #[test]
     fn test_only_the_last_resort_key_package_is_marked_as_such() {
         let alice = TestUser::new();
@@ -6881,7 +7017,7 @@ mod tests {
         user_uuid: &str,
         key_pair: Option<(SignatureSecretKey, SignaturePublicKey)>,
     ) -> Client<impl MlsConfig> {
-        let crypto_provider = crate::cryptography::mls::config::crypto_provider();
+        let crypto_provider = crypto_provider();
 
         let (secret, public) = key_pair.unwrap_or_else(|| {
             crypto_provider
@@ -7322,7 +7458,7 @@ mod tests {
         let group_uuid = new_group_uuid();
         let mallory_uuid = Uuid::new_v4().to_string();
 
-        let crypto_provider = crate::cryptography::mls::config::crypto_provider();
+        let crypto_provider = crypto_provider();
         let cipher_suite_provider = crypto_provider.cipher_suite_provider(CIPHER_SUITE).unwrap();
         let (secret, public) = cipher_suite_provider.signature_key_generate().unwrap();
 

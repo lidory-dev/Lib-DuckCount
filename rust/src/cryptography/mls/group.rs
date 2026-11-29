@@ -90,7 +90,7 @@ use crate::cryptography::mls::{
     MlsError, MlsProfile,
     commit_rule::CommitRule,
     config::{DuckCountMlsConfig, with_commit_rule},
-    identity::{credential::user_uuid_from, fingerprint::fingerprint},
+    identity::credential::user_uuid_from,
     invitation::{pin_invitees, shared_welcome, validate_invitees, welcome_payload_extensions},
     storage::{
         group_state::{Allowance, with_allowance},
@@ -101,6 +101,7 @@ use crate::cryptography::mls::{
         ProcessedMessage,
     },
 };
+use crate::cryptography::signatures::fingerprint::fingerprint;
 
 /// A group this user belongs to.
 ///
@@ -167,9 +168,7 @@ impl MlsGroup {
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
     /// * `MlsError::ProtocolFailed` - If the key cannot be derived.
     pub fn content_key(&self, group_uuid: String) -> Result<Vec<u8>, MlsError> {
-        let group = self.locked()?;
-
-        exported_content_key(&group, &group_uuid)
+        self.export_secret(CONTENT_KEY_LABEL, group_uuid.as_bytes(), CONTENT_KEY_LEN)
     }
 
     /// The content key of the epoch the pending Commit leads to, see
@@ -203,14 +202,11 @@ impl MlsGroup {
         &self,
         group_uuid: String,
     ) -> Result<Vec<u8>, MlsError> {
-        // mls-rs keeps what applying a Commit writes, the record of the epoch
-        // it ends above all, in the group until the group is written to
-        // storage, which the copy never is.
-        let mut next = self.locked()?.clone();
-
-        next.apply_pending_commit()?;
-
-        exported_content_key(&next, &group_uuid)
+        self.export_secret_after_pending_commit(
+            CONTENT_KEY_LABEL,
+            group_uuid.as_bytes(),
+            CONTENT_KEY_LEN,
+        )
     }
 
     /// The group's current members.
@@ -940,6 +936,54 @@ impl MlsGroup {
         }
     }
 
+    /// What the MLS exporter derives in the epoch the group is in (RFC 9420,
+    /// section 8.5): `len` bytes under `label`, with `context`. Every member
+    /// in the epoch derives the same secret, and what is exported under one
+    /// label is independent of what is exported under any other.
+    ///
+    /// # Errors
+    ///
+    /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
+    /// * `MlsError::ProtocolFailed` - If the secret cannot be derived.
+    pub fn export_secret(
+        &self,
+        label: &[u8],
+        context: &[u8],
+        len: usize,
+    ) -> Result<Vec<u8>, MlsError> {
+        let group = self.locked()?;
+
+        exported_secret(&group, label, context, len)
+    }
+
+    /// [`export_secret`](Self::export_secret) in the epoch the pending Commit
+    /// leads to, derived from a copy of the group with the Commit applied,
+    /// which is dropped once the secret is read: nothing is stored, and the
+    /// Commit stays pending.
+    ///
+    /// # Errors
+    ///
+    /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
+    /// * `MlsError::ProtocolFailed` - If no Commit is pending, or the secret
+    ///   cannot be derived.
+    /// * `MlsError::StorageFailed` - If the host storage fails as the epochs
+    ///   the group retains are looked up, which applying the Commit does.
+    pub fn export_secret_after_pending_commit(
+        &self,
+        label: &[u8],
+        context: &[u8],
+        len: usize,
+    ) -> Result<Vec<u8>, MlsError> {
+        // mls-rs keeps what applying a Commit writes, the record of the epoch
+        // it ends above all, in the group until the group is written to
+        // storage, which the copy never is.
+        let mut next = self.locked()?.clone();
+
+        next.apply_pending_commit()?;
+
+        exported_secret(&next, label, context, len)
+    }
+
     /// [`add_members`](Self::add_members), handing the new members
     /// `group_info_extensions` in the GroupInfo their Welcome carries rather
     /// than DuckCount's payload. The members already in the group can read
@@ -1213,18 +1257,21 @@ const CONTENT_KEY_LABEL: &[u8] = b"DuckCount 1.0 Group content key";
 /// group's information and expenses are sealed with.
 const CONTENT_KEY_LEN: usize = 32;
 
-/// The content key of the epoch `group` is in, see [`MlsGroup::content_key`].
+/// What the MLS exporter derives in the epoch `group` is in, see
+/// [`MlsGroup::export_secret`].
 ///
 /// # Errors
 ///
-/// * `MlsError::ProtocolFailed` - If the key cannot be derived.
-fn exported_content_key(
+/// * `MlsError::ProtocolFailed` - If the secret cannot be derived.
+fn exported_secret(
     group: &Group<DuckCountMlsConfig>,
-    group_uuid: &str,
+    label: &[u8],
+    context: &[u8],
+    len: usize,
 ) -> Result<Vec<u8>, MlsError> {
-    let key = group.export_secret(CONTENT_KEY_LABEL, group_uuid.as_bytes(), CONTENT_KEY_LEN)?;
+    let secret = group.export_secret(label, context, len)?;
 
-    Ok(key.as_bytes().to_vec())
+    Ok(secret.as_bytes().to_vec())
 }
 
 /// Stores `group` at rest, holding it to what a group of the members it has

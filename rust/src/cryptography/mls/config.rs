@@ -20,16 +20,17 @@ use mls_rs::identity::SigningIdentity;
 use mls_rs::mls_rules::{
     CommitDirection, CommitOptions, CommitSource, EncryptionOptions, ProposalBundle, ProposalSource,
 };
-use mls_rs::{Client, CryptoProvider, MlsRules};
+use mls_rs::{Client, MlsRules};
 use mls_rs_core::crypto::{SignaturePublicKey, SignatureSecretKey};
 use mls_rs_crypto_awslc::AwsLcCryptoProvider;
 
 use crate::cryptography::mls::{
-    CIPHER_SUITE, MlsError,
+    MlsError,
     commit_rule::{CommitRule, MemberCommitVerdict},
     identity::{credential::user_uuid_from, pinning_provider::PinningIdentityProvider},
     storage::{group_state::SealedGroupStateStorage, key_package::SealedKeyPackageStorage},
 };
+use crate::cryptography::signatures::suite::{CIPHER_SUITE, crypto_provider};
 
 /// How long a generated key package stays valid.
 ///
@@ -70,16 +71,6 @@ pub type DuckCountMlsConfig = WithMlsRules<
         >,
     >,
 >;
-
-/// The crypto provider, restricted to the single supported cipher suite.
-///
-/// Restriction is the point. `AwsLcCryptoProvider::new()` would also enable the
-/// classical suites, and a client that supports them can be steered onto one by
-/// a peer, losing post-quantum confidentiality without anything visibly going
-/// wrong. With only [`CIPHER_SUITE`] enabled, a downgrade attempt fails instead.
-pub fn crypto_provider() -> AwsLcCryptoProvider {
-    AwsLcCryptoProvider::with_enabled_cipher_suites(vec![CIPHER_SUITE])
-}
 
 /// The protocol rules every DuckCount client applies.
 pub fn mls_rules() -> DuckCountMlsRules {
@@ -444,38 +435,4 @@ pub fn build_client(
         .key_package_lifetime(key_package_lifetime)
         .signing_identity(signing_identity, signer, CIPHER_SUITE)
         .build()
-}
-
-/// The primitives of [`CIPHER_SUITE`]: its signatures, hashes and AEAD.
-///
-/// # Errors
-///
-/// * `MlsError::ProtocolFailed` - If the cipher suite is unavailable.
-pub fn cipher_suite_provider()
--> Result<<AwsLcCryptoProvider as CryptoProvider>::CipherSuiteProvider, MlsError> {
-    crypto_provider()
-        .cipher_suite_provider(CIPHER_SUITE)
-        .ok_or_else(|| {
-            MlsError::ProtocolFailed("The configured cipher suite is unavailable.".to_string())
-        })
-}
-
-/// Generates a fresh signature key pair for the configured cipher suite.
-///
-/// # Returns
-///
-/// * `Result<(SignatureSecretKey, mls_rs_core::crypto::SignaturePublicKey), MlsError>` -
-///   The new key pair.
-///
-/// # Errors
-///
-/// * `MlsError::ProtocolFailed` - If the cipher suite is unavailable or key
-///   generation fails.
-pub fn generate_signature_key_pair()
--> Result<(SignatureSecretKey, mls_rs_core::crypto::SignaturePublicKey), MlsError> {
-    use mls_rs::CipherSuiteProvider;
-
-    cipher_suite_provider()?
-        .signature_key_generate()
-        .map_err(|error| MlsError::ProtocolFailed(error.to_string()))
 }

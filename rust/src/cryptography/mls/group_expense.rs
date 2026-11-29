@@ -109,13 +109,10 @@
 //! one of another kind.
 
 use mls_rs_codec::{MlsEncode, MlsSize};
-use mls_rs_core::crypto::SignatureSecretKey;
 
 use crate::algorithm::expense::MAX_GROUP_EXPENSE_EDITS;
-use crate::cryptography::mls::{
-    MlsError,
-    sign_content::{self, labelled},
-};
+use crate::cryptography::mls::{MlsError, client::MlsClient};
+use crate::cryptography::signatures::sign_content;
 
 /// The `SignContent` label of a group expense signature.
 pub(crate) const LABEL: &[u8] = b"DuckCount 1.0 GroupExpense";
@@ -222,11 +219,13 @@ pub fn verify_group_expense(
         return false;
     }
 
-    let Ok(signed) = to_be_signed(&author_uuid, version) else {
-        return false;
-    };
-
-    sign_content::verifies(author_signature_key, &signature, &signed)
+    sign_content::verify_labelled(
+        LABEL,
+        &author_uuid,
+        &in_signed_order(version),
+        author_signature_key,
+        &signature,
+    )
 }
 
 /// Whether `signature` is `author_uuid`'s signature over `deletion`, made with
@@ -269,11 +268,13 @@ pub fn verify_group_expense_deletion(
         return false;
     }
 
-    let Ok(signed) = labelled(DELETION_LABEL, &author_uuid, &deletion) else {
-        return false;
-    };
-
-    sign_content::verifies(author_signature_key, &signature, &signed)
+    sign_content::verify_labelled(
+        DELETION_LABEL,
+        &author_uuid,
+        &deletion,
+        author_signature_key,
+        &signature,
+    )
 }
 
 /// Whether `member_uuid` is who `settlement` was paid to: its one beneficiary.
@@ -284,49 +285,33 @@ fn is_recipient(member_uuid: &str, settlement: &GroupExpenseVersion) -> bool {
     )
 }
 
-/// Signs `version` as `author_uuid`, whose MLS signature private key is
-/// `secret_key`.
+/// Signs `version` as the user of `client`, its author.
 ///
 /// # Errors
 ///
 /// * `MlsError::ProtocolFailed` - If the version cannot be encoded or signed.
-pub(crate) fn sign(
-    secret_key: &SignatureSecretKey,
-    author_uuid: &str,
-    version: GroupExpenseVersion,
-) -> Result<Vec<u8>, MlsError> {
-    let signed = to_be_signed(author_uuid, version)
-        .map_err(|error| MlsError::ProtocolFailed(error.to_string()))?;
-
-    sign_content::sign(secret_key, &signed)
+pub(crate) fn sign(client: &MlsClient, version: GroupExpenseVersion) -> Result<Vec<u8>, MlsError> {
+    client.sign_labelled(LABEL, &in_signed_order(version))
 }
 
-/// Signs `deletion` as `author_uuid`, whose MLS signature private key is
-/// `secret_key`.
+/// Signs `deletion` as the user of `client`, its author.
 ///
 /// # Errors
 ///
 /// * `MlsError::ProtocolFailed` - If the flag cannot be encoded or signed.
 pub(crate) fn sign_deletion(
-    secret_key: &SignatureSecretKey,
-    author_uuid: &str,
+    client: &MlsClient,
     deletion: GroupExpenseDeletion,
 ) -> Result<Vec<u8>, MlsError> {
-    let signed = labelled(DELETION_LABEL, author_uuid, &deletion)
-        .map_err(|error| MlsError::ProtocolFailed(error.to_string()))?;
-
-    sign_content::sign(secret_key, &signed)
+    client.sign_labelled(DELETION_LABEL, &deletion)
 }
 
-/// The bytes a signature is made over: the author and the version, with the
-/// beneficiaries in UUID order, wrapped in a labelled `SignContent`.
-fn to_be_signed(
-    author_uuid: &str,
-    mut version: GroupExpenseVersion,
-) -> Result<Vec<u8>, mls_rs_codec::Error> {
+/// The version a signature is made over, under [`LABEL`]: `version`, with
+/// the beneficiaries in UUID order.
+pub(crate) fn in_signed_order(mut version: GroupExpenseVersion) -> GroupExpenseVersion {
     version
         .beneficiaries
         .sort_by(|first, second| first.user_uuid.cmp(&second.user_uuid));
 
-    labelled(LABEL, author_uuid, &version)
+    version
 }

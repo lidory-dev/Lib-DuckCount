@@ -1,8 +1,7 @@
 #[cfg(test)]
 mod tests {
-    use crate::cryptography::mls::identity::fingerprint::{
-        FINGERPRINT_DOMAIN, fingerprint, safety_number,
-    };
+    use crate::cryptography::mls::identity::fingerprint::FINGERPRINT_DOMAIN;
+    use crate::cryptography::signatures::fingerprint::{fingerprint, safety_number};
 
     /// A UUID lower than [`HIGHER_UUID`], so the order of the halves is known.
     const LOWER_UUID: &str = "01234567-89ab-4cde-8f01-23456789abcd";

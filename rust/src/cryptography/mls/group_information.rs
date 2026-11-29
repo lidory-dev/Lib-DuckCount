@@ -37,12 +37,9 @@
 //! version's, or a version's as one of another kind.
 
 use mls_rs_codec::{MlsEncode, MlsSize};
-use mls_rs_core::crypto::SignatureSecretKey;
 
-use crate::cryptography::mls::{
-    MlsError,
-    sign_content::{self, labelled},
-};
+use crate::cryptography::mls::{MlsError, client::MlsClient};
+use crate::cryptography::signatures::sign_content;
 
 /// The `SignContent` label of a group information signature.
 pub(crate) const LABEL: &[u8] = b"DuckCount 1.0 GroupInformation";
@@ -84,27 +81,21 @@ pub fn verify_group_information(
     information: GroupInformation,
     signature: Vec<u8>,
 ) -> bool {
-    let Ok(signed) = labelled(LABEL, &owner_uuid, &information) else {
-        return false;
-    };
-
-    sign_content::verifies(owner_signature_key, &signature, &signed)
+    sign_content::verify_labelled(
+        LABEL,
+        &owner_uuid,
+        &information,
+        owner_signature_key,
+        &signature,
+    )
 }
 
-/// Signs `information` as `owner_uuid`, whose MLS signature private key is
-/// `secret_key`.
+/// Signs `information` as the user of `client`, the group's owner.
 ///
 /// # Errors
 ///
 /// * `MlsError::ProtocolFailed` - If the information cannot be encoded or
 ///   signed.
-pub(crate) fn sign(
-    secret_key: &SignatureSecretKey,
-    owner_uuid: &str,
-    information: GroupInformation,
-) -> Result<Vec<u8>, MlsError> {
-    let signed = labelled(LABEL, owner_uuid, &information)
-        .map_err(|error| MlsError::ProtocolFailed(error.to_string()))?;
-
-    sign_content::sign(secret_key, &signed)
+pub(crate) fn sign(client: &MlsClient, information: GroupInformation) -> Result<Vec<u8>, MlsError> {
+    client.sign_labelled(LABEL, &information)
 }

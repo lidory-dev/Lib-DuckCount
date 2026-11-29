@@ -10,16 +10,17 @@ mod tests {
     use crate::cryptography::encryption::encrypt::encrypt_using_symmetric_key_with_associated_data;
     use crate::cryptography::encryption::encrypted_field::EncryptedField;
     use crate::cryptography::encryption::keys::generate_symmetric_encryption_key;
-    use crate::cryptography::mls::config::generate_signature_key_pair;
+    use crate::cryptography::mls::MlsError;
     use crate::cryptography::mls::group_expense::{
-        self, GroupExpenseBeneficiary, GroupExpenseDeletion, GroupExpenseVersion, sign,
-        sign_deletion, verify_group_expense, verify_group_expense_deletion,
+        self, GroupExpenseBeneficiary, GroupExpenseDeletion, GroupExpenseVersion, in_signed_order,
+        verify_group_expense, verify_group_expense_deletion,
     };
     use crate::cryptography::mls::group_information::{self, GroupInformation};
     use crate::cryptography::mls::one_time_expense::{
         self, OneTimeExpenseManifest, OneTimeExpenseSettledMark, SealedValue,
     };
-    use crate::cryptography::mls::sign_content::{self, labelled};
+    use crate::cryptography::signatures::sign_content::{self, labelled, sign_labelled};
+    use crate::cryptography::signatures::suite::generate_signature_key_pair;
     use crate::cryptography::tests::to_hex;
 
     /// The author the known answers below are signed as.
@@ -28,6 +29,36 @@ mod tests {
     const BOB: &str = "3c9a7d41-2e6b-4f08-9a15-c47e0b2d8f63";
     const CAROL: &str = "7f2e9b04-6d1a-4c53-8e27-0a9c5b3d1f48";
     const DAVE: &str = "b51d0e8c-3f7a-4296-a4c0-e82f6b19d7a5";
+
+    /// Signs `version` as `author_uuid`, whose MLS signature private key is
+    /// `secret_key`, as a client signs it as its user.
+    fn sign(
+        secret_key: &SignatureSecretKey,
+        author_uuid: &str,
+        version: GroupExpenseVersion,
+    ) -> Result<Vec<u8>, MlsError> {
+        sign_labelled(
+            secret_key,
+            group_expense::LABEL,
+            author_uuid,
+            &in_signed_order(version),
+        )
+    }
+
+    /// Signs `deletion` as `author_uuid`, whose MLS signature private key is
+    /// `secret_key`, as a client signs it as its user.
+    fn sign_deletion(
+        secret_key: &SignatureSecretKey,
+        author_uuid: &str,
+        deletion: GroupExpenseDeletion,
+    ) -> Result<Vec<u8>, MlsError> {
+        sign_labelled(
+            secret_key,
+            group_expense::DELETION_LABEL,
+            author_uuid,
+            &deletion,
+        )
+    }
 
     struct Author {
         uuid: String,
@@ -81,9 +112,7 @@ mod tests {
         /// Signs `signed` as this author the way a group expense is signed,
         /// but under `label`.
         fn sign_labelled(&self, label: &[u8], signed: &impl mls_rs_codec::MlsEncode) -> Vec<u8> {
-            let signed = labelled(label, &self.uuid, signed).unwrap();
-
-            sign_content::sign(&self.secret_key, &signed).unwrap()
+            sign_labelled(&self.secret_key, label, &self.uuid, signed).unwrap()
         }
     }
 

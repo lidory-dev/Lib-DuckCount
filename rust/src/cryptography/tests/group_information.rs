@@ -3,16 +3,32 @@ mod tests {
     use mls_rs_core::crypto::{SignaturePublicKey, SignatureSecretKey};
     use uuid::Uuid;
 
-    use crate::cryptography::mls::config::generate_signature_key_pair;
+    use crate::cryptography::mls::MlsError;
     use crate::cryptography::mls::group_information::{
-        self, GroupInformation, sign, verify_group_information,
+        self, GroupInformation, verify_group_information,
     };
     use crate::cryptography::mls::one_time_expense;
-    use crate::cryptography::mls::sign_content::{self, labelled};
+    use crate::cryptography::signatures::sign_content::{self, labelled, sign_labelled};
+    use crate::cryptography::signatures::suite::generate_signature_key_pair;
     use crate::cryptography::tests::to_hex;
 
     /// The owner the known answers below are signed as.
     const SIGNER_UUID: &str = "01234567-89ab-4cde-8f01-23456789abcd";
+
+    /// Signs `information` as `owner_uuid`, whose MLS signature private key is
+    /// `secret_key`, as a client signs it as its user.
+    fn sign(
+        secret_key: &SignatureSecretKey,
+        owner_uuid: &str,
+        information: GroupInformation,
+    ) -> Result<Vec<u8>, MlsError> {
+        sign_labelled(
+            secret_key,
+            group_information::LABEL,
+            owner_uuid,
+            &information,
+        )
+    }
 
     struct Owner {
         uuid: String,
@@ -47,9 +63,7 @@ mod tests {
         /// Signs `information` as this owner the way it is signed, but under
         /// `label`.
         fn sign_labelled(&self, label: &[u8], information: &GroupInformation) -> Vec<u8> {
-            let signed = labelled(label, &self.uuid, information).unwrap();
-
-            sign_content::sign(&self.secret_key, &signed).unwrap()
+            sign_labelled(&self.secret_key, label, &self.uuid, information).unwrap()
         }
     }
 

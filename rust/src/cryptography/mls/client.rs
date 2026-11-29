@@ -7,6 +7,7 @@ use mls_rs::extension::built_in::RatchetTreeExt;
 use mls_rs::identity::SigningIdentity;
 use mls_rs::time::MlsTime;
 use mls_rs::{Client, ExtensionList, Group, MlsMessage};
+use mls_rs_codec::MlsEncode;
 use mls_rs_core::crypto::{SignaturePublicKey, SignatureSecretKey};
 
 use crate::cryptography::mls::{
@@ -17,7 +18,6 @@ use crate::cryptography::mls::{
     group_information::{self, GroupInformation},
     identity::{
         credential::{credential_for, user_uuid_from},
-        fingerprint::safety_number,
         pinning_provider::PinningIdentityProvider,
         signature_key::{self, SignatureKeyPair},
     },
@@ -38,6 +38,7 @@ use crate::cryptography::mls::{
 };
 #[cfg(doc)]
 use crate::cryptography::mls::{MAX_GROUP_MEMBERS, group_id};
+use crate::cryptography::signatures::{fingerprint::safety_number, sign_content};
 
 /// The highest epoch a Welcome, or a GroupInfo a rejoin is built from, may
 /// put a joined group at.
@@ -207,7 +208,7 @@ impl MlsClient {
         &self,
         manifest: OneTimeExpenseManifest,
     ) -> Result<Vec<u8>, MlsError> {
-        one_time_expense::sign(&self.signature_key_pair.secret, &self.user_uuid, manifest)
+        one_time_expense::sign(self, manifest)
     }
 
     /// Signs the mark saying whether a one-time expense this user is the
@@ -224,7 +225,7 @@ impl MlsClient {
         &self,
         mark: OneTimeExpenseSettledMark,
     ) -> Result<Vec<u8>, MlsError> {
-        one_time_expense::sign_settled_mark(&self.signature_key_pair.secret, &self.user_uuid, mark)
+        one_time_expense::sign_settled_mark(self, mark)
     }
 
     /// Signs one version of the information of a group this user owns.
@@ -241,11 +242,7 @@ impl MlsClient {
         &self,
         information: GroupInformation,
     ) -> Result<Vec<u8>, MlsError> {
-        group_information::sign(
-            &self.signature_key_pair.secret,
-            &self.user_uuid,
-            information,
-        )
+        group_information::sign(self, information)
     }
 
     /// Signs one version of a group expense this user writes, be it the
@@ -262,7 +259,7 @@ impl MlsClient {
     /// * `MlsError::ProtocolFailed` - If the version cannot be encoded or
     ///   signed.
     pub fn sign_group_expense(&self, version: GroupExpenseVersion) -> Result<Vec<u8>, MlsError> {
-        group_expense::sign(&self.signature_key_pair.secret, &self.user_uuid, version)
+        group_expense::sign(self, version)
     }
 
     /// Signs the flag saying whether a group expense is deleted, as this user
@@ -280,7 +277,7 @@ impl MlsClient {
         &self,
         deletion: GroupExpenseDeletion,
     ) -> Result<Vec<u8>, MlsError> {
-        group_expense::sign_deletion(&self.signature_key_pair.secret, &self.user_uuid, deletion)
+        group_expense::sign_deletion(self, deletion)
     }
 
     /// Generates key packages to publish so peers can add this user to groups
@@ -981,6 +978,25 @@ impl MlsClient {
         signature_key::save(&store, &sealing_key, &user_uuid, &signature_key_pair)?;
 
         Self::assemble(user_uuid, store, sealing_key, signature_key_pair, profile)
+    }
+
+    /// Signs `signed` as this user, under `label`, as
+    /// [`sign_content`] describes, with the key its peers pin for them.
+    ///
+    /// # Errors
+    ///
+    /// * `MlsError::ProtocolFailed` - If `signed` cannot be encoded or signed.
+    pub fn sign_labelled(
+        &self,
+        label: &[u8],
+        signed: &impl MlsEncode,
+    ) -> Result<Vec<u8>, MlsError> {
+        sign_content::sign_labelled(
+            &self.signature_key_pair.secret,
+            label,
+            &self.user_uuid,
+            signed,
+        )
     }
 
     /// [`create_group`](Self::create_group), handing the invitees

@@ -3,17 +3,48 @@ mod tests {
     use mls_rs_core::crypto::{SignaturePublicKey, SignatureSecretKey};
     use uuid::Uuid;
 
-    use crate::cryptography::mls::config::generate_signature_key_pair;
+    use crate::cryptography::mls::MlsError;
     use crate::cryptography::mls::one_time_expense::{
         self, OneTimeExpenseBeneficiary, OneTimeExpenseManifest, OneTimeExpenseSettledMark,
-        SealedValue, sign, sign_settled_mark, verify_one_time_expense,
+        SealedValue, in_signed_order, verify_one_time_expense,
         verify_one_time_expense_settled_mark,
     };
-    use crate::cryptography::mls::sign_content::{self, labelled};
+    use crate::cryptography::signatures::sign_content::{self, labelled, sign_labelled};
+    use crate::cryptography::signatures::suite::generate_signature_key_pair;
     use crate::cryptography::tests::to_hex;
 
     /// The creditor the known answers below are signed as.
     const SIGNER_UUID: &str = "01234567-89ab-4cde-8f01-23456789abcd";
+
+    /// Signs `manifest` as `creditor_uuid`, whose MLS signature private key is
+    /// `secret_key`, as a client signs it as its user.
+    fn sign(
+        secret_key: &SignatureSecretKey,
+        creditor_uuid: &str,
+        manifest: OneTimeExpenseManifest,
+    ) -> Result<Vec<u8>, MlsError> {
+        sign_labelled(
+            secret_key,
+            one_time_expense::LABEL,
+            creditor_uuid,
+            &in_signed_order(manifest),
+        )
+    }
+
+    /// Signs `mark` as `creditor_uuid`, whose MLS signature private key is
+    /// `secret_key`, as a client signs it as its user.
+    fn sign_settled_mark(
+        secret_key: &SignatureSecretKey,
+        creditor_uuid: &str,
+        mark: OneTimeExpenseSettledMark,
+    ) -> Result<Vec<u8>, MlsError> {
+        sign_labelled(
+            secret_key,
+            one_time_expense::SETTLED_MARK_LABEL,
+            creditor_uuid,
+            &mark,
+        )
+    }
 
     struct Creditor {
         uuid: String,
