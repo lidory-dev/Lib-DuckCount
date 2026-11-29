@@ -25,10 +25,8 @@ const PARTIAL_HASH_LENGTH: usize = 10;
 /// # Example
 ///
 /// ```rust
-/// # use lib_duckcount::cryptography::{
-/// #     encryption::keys::generate_symmetric_encryption_key,
-/// #     profile::profile_encryption_key_partial_hash,
-/// # };
+/// # use lib_duckcount::cryptography::profile::profile_encryption_key_partial_hash;
+/// # use lidory_crypto_core::encryption::keys::generate_symmetric_encryption_key;
 /// let key = generate_symmetric_encryption_key();
 ///
 /// let partial_hash = profile_encryption_key_partial_hash(&key);

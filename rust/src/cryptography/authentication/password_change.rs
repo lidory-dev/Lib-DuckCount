@@ -1,5 +1,8 @@
 use std::sync::Mutex;
 
+use lidory_crypto_core::encryption::{
+    encrypt::encrypt_using_symmetric_key, encrypted_field::EncryptedField,
+};
 use opaque_ke::{
     ClientLogin, ClientRegistration, ClientRegistrationFinishParameters, CredentialResponse,
     RegistrationResponse,
@@ -7,12 +10,9 @@ use opaque_ke::{
 use rand::rngs::OsRng;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::cryptography::{
-    authentication::{
-        AuthenticationError, DUCKCOUNT_OPAQUE, DefaultCipherSuite, OpaqueProfile,
-        login_finish_parameters, root_key_wrapping_key,
-    },
-    encryption::{encrypt::encrypt_using_symmetric_key, encrypted_field::EncryptedField},
+use crate::cryptography::authentication::{
+    AuthenticationError, DUCKCOUNT_OPAQUE, DefaultCipherSuite, OpaqueProfile,
+    login_finish_parameters, root_key_wrapping_key,
 };
 
 /// Represents a client-side OPAQUE password change session.
@@ -201,7 +201,7 @@ impl PasswordChange {
     /// an [`AuthenticationError`] otherwise. On success the result holds the
     /// serialized `CredentialFinalization` and `RegistrationUpload` messages and
     /// `root_key` sealed under the first
-    /// [NON_DETERMINISTIC_ENCRYPTION_KEY_SIZE](crate::cryptography::encryption::keys::NON_DETERMINISTIC_ENCRYPTION_KEY_SIZE)
+    /// [NON_DETERMINISTIC_ENCRYPTION_KEY_SIZE](lidory_crypto_core::encryption::keys::NON_DETERMINISTIC_ENCRYPTION_KEY_SIZE)
     /// bytes of the new password's export key, which a later
     /// [Login::unseal_root_key](super::login::Login::unseal_root_key) with the
     /// new password opens.

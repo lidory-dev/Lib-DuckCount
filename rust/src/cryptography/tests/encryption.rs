@@ -1,46 +1,24 @@
 #[cfg(test)]
 mod tests {
-    use crate::cryptography::encryption::{
-        EncryptionError,
+    //! Known answers of lidory-crypto-core's encryption that DuckCount's
+    //! stored data depends on: the root key seal, deterministic encryption,
+    //! the key the MLS records are sealed under and the JSON of an encrypted
+    //! field. The core pins them too; these copies run through its public API,
+    //! so that a core release changing any of them fails here before any data
+    //! written so far stops opening.
+
+    use argon2::{Algorithm, Argon2, Params, Version};
+    use lidory_crypto_core::encryption::{
         decrypt::{
             decrypt_deterministically_using_symmetric_key, decrypt_using_symmetric_key,
             decrypt_using_symmetric_key_with_associated_data,
         },
-        encrypt::{
-            encrypt_deterministically_using_symmetric_key, encrypt_using_symmetric_key,
-            encrypt_using_symmetric_key_with_associated_data,
-        },
+        encrypt::encrypt_deterministically_using_symmetric_key,
         encrypted_field::EncryptedField,
-        keys::{
-            generate_symmetric_deterministic_encryption_key, generate_symmetric_encryption_key,
-        },
+        keys::{KeyUsage, derive_key},
     };
-    use aes_gcm::{AeadCore, Aes256Gcm};
-    use rand::rngs::OsRng;
 
-    #[test]
-    fn test_encrypt_deterministically() {
-        let key = generate_symmetric_deterministic_encryption_key();
-        let plaintext = b"hello world".to_vec();
-
-        let ciphertext1 = encrypt_deterministically_using_symmetric_key(&key, &plaintext).unwrap();
-
-        let ciphertext2 = encrypt_deterministically_using_symmetric_key(&key, &plaintext).unwrap();
-
-        assert_eq!(ciphertext1, ciphertext2);
-    }
-
-    #[test]
-    fn test_encrypt_decrypt_deterministic() {
-        let key = generate_symmetric_deterministic_encryption_key();
-        let plaintext = b"hello world".to_vec();
-
-        let ciphertext = encrypt_deterministically_using_symmetric_key(&key, &plaintext).unwrap();
-
-        let decrypted = decrypt_deterministically_using_symmetric_key(&key, &ciphertext).unwrap();
-
-        assert_eq!(decrypted, plaintext);
-    }
+    use crate::cryptography::tests::{from_hex, to_hex};
 
     /// Pins deterministic encryption: AES-256-SIV under the fixed nonce, with
     /// no associated data. Changing either leaves what was sealed so far
@@ -48,7 +26,7 @@ mod tests {
     #[test]
     fn test_deterministic_encryption_opens_and_seals_a_known_ciphertext() {
         let key = vec![0u8; 64];
-        let sealed = hex("3477c7c5c0496ddfdbf897ccc17401ac1d");
+        let sealed = from_hex("3477c7c5c0496ddfdbf897ccc17401ac1d");
 
         assert_eq!(
             encrypt_deterministically_using_symmetric_key(&key, &b"x".to_vec()).unwrap(),
@@ -61,146 +39,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_decrypt_deterministic_failure() {
-        let key = generate_symmetric_deterministic_encryption_key();
-        let wrong_key = generate_symmetric_deterministic_encryption_key();
-        let plaintext = b"hello world".to_vec();
-
-        let ciphertext = encrypt_deterministically_using_symmetric_key(&key, &plaintext).unwrap();
-
-        // Wrong key should fail.
-        assert!(decrypt_deterministically_using_symmetric_key(&wrong_key, &ciphertext).is_err());
-
-        // Corrupted ciphertext should fail.
-        let mut corrupted_ciphertext = ciphertext.clone();
-        corrupted_ciphertext[0] ^= 0xFF;
-
-        assert!(
-            decrypt_deterministically_using_symmetric_key(&key, &corrupted_ciphertext).is_err()
-        );
-    }
-
-    #[test]
-    fn test_encrypt_decrypt_non_deterministic() {
-        let key = generate_symmetric_encryption_key();
-        let plaintext = b"hello world".to_vec();
-
-        let encrypted = encrypt_using_symmetric_key(&key, &plaintext).unwrap();
-
-        let decrypted =
-            decrypt_using_symmetric_key(&key, &encrypted.ciphertext, &encrypted.nonce).unwrap();
-
-        assert_eq!(decrypted, plaintext);
-    }
-
-    #[test]
-    fn test_decrypt_non_deterministic_failure() {
-        let key = generate_symmetric_encryption_key();
-        let wrong_key = generate_symmetric_encryption_key();
-        let plaintext = b"hello world".to_vec();
-
-        let encrypted = encrypt_using_symmetric_key(&key, &plaintext).unwrap();
-
-        // Wrong key should fail.
-        assert!(
-            decrypt_using_symmetric_key(&wrong_key, &encrypted.ciphertext, &encrypted.nonce)
-                .is_err()
-        );
-
-        // Corrupted ciphertext should fail.
-        let mut corrupted_ciphertext = encrypted.ciphertext.clone();
-        corrupted_ciphertext[0] ^= 0xFF;
-        assert!(
-            decrypt_using_symmetric_key(&key, &corrupted_ciphertext, &encrypted.nonce).is_err()
-        );
-
-        // Wrong nonce should fail.
-        let wrong_nonce = Aes256Gcm::generate_nonce(&mut OsRng).to_vec();
-        assert!(decrypt_using_symmetric_key(&key, &encrypted.ciphertext, &wrong_nonce).is_err());
-    }
-
-    #[test]
-    fn test_decrypt_non_deterministic_refuses_a_nonce_of_the_wrong_length() {
-        let key = generate_symmetric_encryption_key();
-        let encrypted = encrypt_using_symmetric_key(&key, &b"hello world".to_vec()).unwrap();
-
-        for length in [0, 3, 11, 13, 64] {
-            assert!(
-                matches!(
-                    decrypt_using_symmetric_key(&key, &encrypted.ciphertext, &vec![0; length]),
-                    Err(EncryptionError::DecryptionFailed)
-                ),
-                "{length}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_associated_data_round_trips() {
-        let key = generate_symmetric_encryption_key();
-        let plaintext = b"12.34".to_vec();
-        let associated_data = b"amount".to_vec();
-
-        let encrypted =
-            encrypt_using_symmetric_key_with_associated_data(&key, &plaintext, &associated_data)
-                .unwrap();
-
-        let decrypted = decrypt_using_symmetric_key_with_associated_data(
-            &key,
-            &encrypted.ciphertext,
-            &encrypted.nonce,
-            &associated_data,
-        )
-        .unwrap();
-
-        assert_eq!(decrypted, plaintext);
-    }
-
-    /// Opens what was sealed under `sealed_for` with `opened_as` as the associated data.
-    fn opens_as(sealed_for: &[u8], opened_as: &[u8]) -> bool {
-        let key = generate_symmetric_encryption_key();
-
-        let encrypted = encrypt_using_symmetric_key_with_associated_data(
-            &key,
-            &b"40.00".to_vec(),
-            &sealed_for.to_vec(),
-        )
-        .unwrap();
-
-        decrypt_using_symmetric_key_with_associated_data(
-            &key,
-            &encrypted.ciphertext,
-            &encrypted.nonce,
-            &opened_as.to_vec(),
-        )
-        .is_ok()
-    }
-
-    #[test]
-    fn test_other_associated_data_does_not_decrypt() {
-        assert!(opens_as(b"amount", b"amount"));
-        assert!(!opens_as(b"amount", b"timestamp"));
-        assert!(!opens_as(b"amount", b""));
-    }
-
-    /// The swap associated data exists to stop: two beneficiaries' shares of one expense are
-    /// sealed under the same key, so only what they are bound to tells them apart.
-    #[test]
-    fn test_a_share_bound_for_one_beneficiary_does_not_open_as_another_s() {
-        let bob = b"share:11111111-1111-1111-1111-111111111111";
-        let carol = b"share:22222222-2222-2222-2222-222222222222";
-
-        assert!(!opens_as(bob, carol));
-    }
-
-    /// Associated data that another one starts with must not pass for it, either way round.
-    #[test]
-    fn test_associated_data_that_prefixes_another_does_not_open_it() {
-        assert!(!opens_as(b"share:abc", b"share"));
-        assert!(!opens_as(b"share", b"share:abc"));
-    }
-
     /// Test case 14 of the GCM specification: AES-256 under an all-zero key and nonce, with
     /// no associated data. Pinned against the bytes rather than a round trip, so that how
     /// the functions are arranged can change without ciphertexts sealed before associated
@@ -210,7 +48,7 @@ mod tests {
         let key = vec![0u8; 32];
         let nonce = vec![0u8; 12];
 
-        let sealed = hex(concat!(
+        let sealed = from_hex(concat!(
             "cea7403d4d606b6e074ec5d3baf39d18",
             "d0d1c8a799996bf0265b98b5d48ab919",
         ));
@@ -247,10 +85,43 @@ mod tests {
         assert_eq!((read.ciphertext, read.nonce), (vec![1, 2, 3], vec![4]));
     }
 
-    fn hex(digits: &str) -> Vec<u8> {
-        (0..digits.len())
-            .step_by(2)
-            .map(|index| u8::from_str_radix(&digits[index..index + 2], 16).unwrap())
-            .collect()
+    /// Pins the derivation the MLS sealing key comes from: Argon2id, version
+    /// 0x13, 19 MiB, 2 passes and 1 lane, over the salt's text rather than
+    /// what it decodes to, as many bytes as the key's use takes. A dependency
+    /// moving its defaults would leave every record sealed so far unreadable.
+    #[test]
+    fn test_derive_key_known_answers() {
+        let secret = b"&eHml-C_AFyWdylXLd50".to_vec();
+        let salt = "AAAAAAAAAAAAAAAAAAAAAA";
+
+        let known_answers = [
+            (
+                KeyUsage::NonDeterministic,
+                "503eff639c9be69ec75b3fe83b78f938fce74fe1122ea8b328db5e94525325a9",
+            ),
+            (
+                KeyUsage::Deterministic,
+                concat!(
+                    "7185b0fbc9645d5592bee22dce228d5c0fd96d82d830c4be0bc7b5f57e291ad1",
+                    "15b1db61842558f1c97928ca0d261f93113f5fe0c132995db385de1989888cd5",
+                ),
+            ),
+        ];
+
+        for (key_usage, expected) in known_answers {
+            let key = derive_key(&secret, salt.to_string(), key_usage).unwrap();
+
+            let mut explicit = vec![0u8; key.len()];
+            Argon2::new(
+                Algorithm::Argon2id,
+                Version::V0x13,
+                Params::new(19 * 1024, 2, 1, None).unwrap(),
+            )
+            .hash_password_into(&secret, salt.as_bytes(), &mut explicit)
+            .unwrap();
+
+            assert_eq!(to_hex(&key), expected);
+            assert_eq!(key, explicit);
+        }
     }
 }

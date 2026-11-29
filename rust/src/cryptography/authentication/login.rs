@@ -1,15 +1,15 @@
 use std::sync::Mutex;
 
+use lidory_crypto_core::encryption::{
+    decrypt::decrypt_using_symmetric_key, encrypted_field::EncryptedField,
+};
 use opaque_ke::{ClientLogin, CredentialResponse};
 use rand::rngs::OsRng;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::cryptography::{
-    authentication::{
-        AuthenticationError, DUCKCOUNT_OPAQUE, DefaultCipherSuite, OpaqueProfile,
-        login_finish_parameters, root_key_wrapping_key,
-    },
-    encryption::{decrypt::decrypt_using_symmetric_key, encrypted_field::EncryptedField},
+use crate::cryptography::authentication::{
+    AuthenticationError, DUCKCOUNT_OPAQUE, DefaultCipherSuite, OpaqueProfile,
+    login_finish_parameters, root_key_wrapping_key,
 };
 
 /// Represents a client-side OPAQUE login session.

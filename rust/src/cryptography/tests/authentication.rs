@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use argon2::{Algorithm, Argon2, Params, RECOMMENDED_SALT_LEN, Version};
+    use lidory_crypto_core::encryption::encrypted_field::EncryptedField;
     use opaque_ke::{
         CipherSuite, CredentialFinalization, CredentialRequest, RegistrationRequest,
         RegistrationUpload, ServerLogin, ServerLoginParameters, ServerRegistration, ServerSetup,
@@ -9,18 +10,13 @@ mod tests {
     };
     use rand::rngs::OsRng;
 
-    use crate::cryptography::{
-        authentication::{
-            AuthenticationError, DUCKCOUNT_OPAQUE, DefaultCipherSuite, OpaqueProfile,
-            login::Login,
-            password_change::{
-                PasswordChange, PasswordChangeFinishResult, PasswordChangeStartResult,
-            },
-            reauth::ReAuth,
-            registration::{Registration, RegistrationFinishResult},
-            root_key_wrapping_key,
-        },
-        encryption::encrypted_field::EncryptedField,
+    use crate::cryptography::authentication::{
+        AuthenticationError, DUCKCOUNT_OPAQUE, DefaultCipherSuite, OpaqueProfile,
+        login::Login,
+        password_change::{PasswordChange, PasswordChangeFinishResult, PasswordChangeStartResult},
+        reauth::ReAuth,
+        registration::{Registration, RegistrationFinishResult},
+        root_key_wrapping_key,
     };
 
     const USERNAME: &str = "duckcountgreatestuser";

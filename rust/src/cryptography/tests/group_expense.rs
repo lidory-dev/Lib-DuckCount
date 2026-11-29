@@ -2,14 +2,14 @@
 mod tests {
     use base64::Engine;
     use base64::prelude::BASE64_STANDARD;
+    use lidory_crypto_core::encryption::decrypt::decrypt_using_symmetric_key_with_associated_data;
+    use lidory_crypto_core::encryption::encrypt::encrypt_using_symmetric_key_with_associated_data;
+    use lidory_crypto_core::encryption::encrypted_field::EncryptedField;
+    use lidory_crypto_core::encryption::keys::generate_symmetric_encryption_key;
     use mls_rs_core::crypto::{SignaturePublicKey, SignatureSecretKey};
     use serde_json::{Value, json};
     use uuid::Uuid;
 
-    use crate::cryptography::encryption::decrypt::decrypt_using_symmetric_key_with_associated_data;
-    use crate::cryptography::encryption::encrypt::encrypt_using_symmetric_key_with_associated_data;
-    use crate::cryptography::encryption::encrypted_field::EncryptedField;
-    use crate::cryptography::encryption::keys::generate_symmetric_encryption_key;
     use crate::cryptography::mls::MlsError;
     use crate::cryptography::mls::group_expense::{
         self, GroupExpenseBeneficiary, GroupExpenseDeletion, GroupExpenseVersion, in_signed_order,

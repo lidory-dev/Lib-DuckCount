@@ -1,15 +1,15 @@
 use std::sync::Mutex;
 
+use lidory_crypto_core::encryption::{
+    encrypt::encrypt_using_symmetric_key, encrypted_field::EncryptedField,
+    keys::generate_symmetric_encryption_key,
+};
 use opaque_ke::{ClientRegistration, ClientRegistrationFinishParameters, RegistrationResponse};
 use rand::rngs::OsRng;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::cryptography::{
-    authentication::{AuthenticationError, DefaultCipherSuite, root_key_wrapping_key},
-    encryption::{
-        encrypt::encrypt_using_symmetric_key, encrypted_field::EncryptedField,
-        keys::generate_symmetric_encryption_key,
-    },
+use crate::cryptography::authentication::{
+    AuthenticationError, DefaultCipherSuite, root_key_wrapping_key,
 };
 
 /// Represents a client-side OPAQUE registration session.

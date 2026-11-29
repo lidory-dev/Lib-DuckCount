@@ -1,10 +1,10 @@
 #[cfg(test)]
 mod tests {
+    use lidory_crypto_core::encryption::keys::generate_symmetric_encryption_key;
     use sha3::{Digest, Sha3_512};
 
-    use crate::cryptography::{
-        encryption::keys::generate_symmetric_encryption_key,
-        profile::{PROFILE_ENCRYPTION_KEY_DOMAIN, profile_encryption_key_partial_hash},
+    use crate::cryptography::profile::{
+        PROFILE_ENCRYPTION_KEY_DOMAIN, profile_encryption_key_partial_hash,
     };
 
     #[test]

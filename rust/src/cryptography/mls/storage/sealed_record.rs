@@ -15,20 +15,18 @@
 //! for another's.
 
 use argon2::password_hash::SaltString;
+use lidory_crypto_core::encryption::{
+    decrypt::decrypt_using_symmetric_key_with_associated_data,
+    encrypt::encrypt_using_symmetric_key_with_associated_data,
+    keys::{KeyUsage, derive_key},
+};
 use rand::rngs::OsRng;
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
-use crate::cryptography::{
-    encryption::{
-        decrypt::decrypt_using_symmetric_key_with_associated_data,
-        encrypt::encrypt_using_symmetric_key_with_associated_data,
-        keys::{KeyUsage, derive_key},
-    },
-    mls::{
-        MlsError,
-        storage::{MlsNamespace, MlsStore},
-    },
+use crate::cryptography::mls::{
+    MlsError,
+    storage::{MlsNamespace, MlsStore},
 };
 
 /// Nonce length of AES-256-GCM, in bytes.

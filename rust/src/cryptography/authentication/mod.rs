@@ -1,6 +1,7 @@
 use std::fmt::Display;
 
 use argon2::{Algorithm, Argon2, Params, Version};
+use lidory_crypto_core::encryption::keys::NON_DETERMINISTIC_ENCRYPTION_KEY_SIZE;
 use opaque_ke::{
     CipherSuite, ClientLoginFinishParameters,
     errors::InternalError,
@@ -8,8 +9,6 @@ use opaque_ke::{
     ksf::Ksf,
 };
 use zeroize::Zeroizing;
-
-use crate::cryptography::encryption::keys::NON_DETERMINISTIC_ENCRYPTION_KEY_SIZE;
 
 pub(crate) mod login;
 pub(crate) mod password_change;
@@ -113,9 +112,9 @@ impl Ksf for PasswordStretching {
 ///
 /// The export key is wider than AES-256-GCM takes. [DefaultCipherSuite] hashes
 /// with SHA-512 (`OprfCs = Ristretto255`), so `export_key` is 64 bytes, while
-/// [encrypt_using_symmetric_key](crate::cryptography::encryption::encrypt::encrypt_using_symmetric_key)
+/// [encrypt_using_symmetric_key](lidory_crypto_core::encryption::encrypt::encrypt_using_symmetric_key)
 /// and its decrypt counterpart accept exactly 32 and reject anything else as
-/// [EncryptionError::WrongKeySize](crate::cryptography::encryption::EncryptionError::WrongKeySize).
+/// [EncryptionError::WrongKeySize](lidory_crypto_core::encryption::EncryptionError::WrongKeySize).
 ///
 /// # Returns
 ///
