@@ -32,6 +32,9 @@ mod tests {
 
     use crate::cryptography::hashing::group_id;
     use crate::cryptography::mls::client::MlsClient;
+    use crate::cryptography::mls::commit_rule::{
+        CommitRule, Member, MemberCommitVerdict, ProposalBundle, Roster,
+    };
     use crate::cryptography::mls::config::mls_rules;
     use crate::cryptography::mls::group::MlsGroup;
     use crate::cryptography::mls::group_expense::{
@@ -48,7 +51,7 @@ mod tests {
         FINGERPRINT_DOMAIN, fingerprint, safety_number,
     };
     use crate::cryptography::mls::invitation::{
-        WELCOME_PAYLOAD_EXTENSION, welcome_payload_extensions,
+        WELCOME_PAYLOAD_EXTENSION, welcome_payload, welcome_payload_extensions,
     };
     use crate::cryptography::mls::one_time_expense::{
         self, OneTimeExpenseBeneficiary, OneTimeExpenseManifest, OneTimeExpenseSettledMark,
@@ -773,6 +776,173 @@ mod tests {
         bob_group
             .encrypt_application_message(b"still here".to_vec())
             .unwrap();
+    }
+
+    /// A commit rule of another product's: every member's Commit from within
+    /// the group judged `verdict`, or refused with
+    /// `MlsError::InvalidCredential` where it is `None`, and a resync allowed
+    /// as `allows_resync` says.
+    struct TestRule {
+        verdict: Option<MemberCommitVerdict>,
+        allows_resync: bool,
+    }
+
+    impl CommitRule for TestRule {
+        fn judge_member_commit(
+            &self,
+            _committer: &Member,
+            _roster: &Roster,
+            _proposals: &ProposalBundle,
+        ) -> Result<MemberCommitVerdict, MlsError> {
+            self.verdict.ok_or(MlsError::InvalidCredential)
+        }
+
+        fn allows_resync(&self) -> bool {
+            self.allows_resync
+        }
+    }
+
+    /// A [`TestRule`], as a group is held to it.
+    fn test_rule(
+        verdict: Option<MemberCommitVerdict>,
+        allows_resync: bool,
+    ) -> Option<Box<dyn CommitRule>> {
+        Some(Box::new(TestRule {
+            verdict,
+            allows_resync,
+        }))
+    }
+
+    #[test]
+    fn test_a_commit_rule_judges_every_members_commit_from_within_the_group() {
+        // Bob, a member, updates his leaf, which DuckCount's policy refuses from
+        // anybody but the creator, and another product's rule may take.
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+        let carol = TestUser::new();
+        let dave = TestUser::new();
+
+        let groups = establish_group(&alice, &[&bob, &carol, &dave]);
+        let (alice_group, bob_group, carol_group, dave_group) =
+            (&groups[0], &groups[1], &groups[2], &groups[3]);
+
+        let epoch = alice_group.epoch().unwrap();
+        let update = bob_group.update().unwrap();
+
+        assert!(matches!(
+            alice_group
+                .process_incoming_message(update.clone(), created_by(&alice))
+                .unwrap_err(),
+            MlsError::UnauthorizedChange
+        ));
+
+        // Refused, or refused with the rule's own error, nothing is stored.
+        let before = alice.store.records();
+
+        assert!(matches!(
+            alice_group
+                .process_incoming_message_with_rule(
+                    update.clone(),
+                    test_rule(Some(MemberCommitVerdict::Refused), true)
+                )
+                .unwrap_err(),
+            MlsError::UnauthorizedChange
+        ));
+        assert!(matches!(
+            alice_group
+                .process_incoming_message_with_rule(update.clone(), test_rule(None, true))
+                .unwrap_err(),
+            MlsError::InvalidCredential
+        ));
+
+        assert_eq!(alice.store.records(), before);
+        assert_eq!(alice_group.epoch().unwrap(), epoch);
+
+        // Taken, holding Bob's leaf or not: his update keeps it as it was.
+        for (group, verdict) in [
+            (carol_group, MemberCommitVerdict::Allowed),
+            (dave_group, MemberCommitVerdict::AllowedHoldingLeaf),
+        ] {
+            assert!(matches!(
+                group
+                    .process_incoming_message_with_rule(
+                        update.clone(),
+                        test_rule(Some(verdict), true)
+                    )
+                    .unwrap(),
+                ProcessedMessage::Commit { committer_user_uuid, removed_self: false, .. }
+                    if committer_user_uuid == Some(bob.uuid.clone())
+            ));
+        }
+
+        accept(bob_group);
+
+        for group in [bob_group, carol_group, dave_group] {
+            assert_eq!(group.epoch().unwrap(), epoch + 1);
+        }
+
+        // Whatever the rule, no Proposal is kept.
+        let proposal = bob_group.propose_self_remove().unwrap();
+
+        assert!(matches!(
+            carol_group
+                .process_incoming_message_with_rule(
+                    proposal,
+                    test_rule(Some(MemberCommitVerdict::Allowed), true)
+                )
+                .unwrap_err(),
+            MlsError::UnauthorizedChange
+        ));
+    }
+
+    #[test]
+    fn test_a_commit_rule_takes_a_resync_only_where_it_allows_one() {
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+        let carol = TestUser::new();
+
+        let group_uuid = new_group_uuid();
+        let groups = establish_group_as(&group_uuid, &alice, &[&bob, &carol]);
+        let (alice_group, carol_group) = (&groups[0], &groups[2]);
+
+        let bob_back = signed_back_in(&bob, &[&alice, &carol]);
+        let rejoin = rejoin_from(&bob_back, alice_group, &group_uuid, &[&alice, &carol]).unwrap();
+
+        let before = alice.store.records();
+
+        assert!(matches!(
+            alice_group
+                .process_incoming_message_with_rule(
+                    rejoin.commit.clone(),
+                    test_rule(Some(MemberCommitVerdict::Allowed), false)
+                )
+                .unwrap_err(),
+            MlsError::UnauthorizedChange
+        ));
+
+        // Without a rule, nothing from outside the group gets that far.
+        assert!(matches!(
+            alice_group
+                .process_incoming_message_with_rule(rejoin.commit.clone(), None)
+                .unwrap_err(),
+            MlsError::InvalidMessage
+        ));
+
+        assert_eq!(alice.store.records(), before);
+
+        // The rule's verdict on a member's Commit has no say in a resync.
+        for group in [alice_group, carol_group] {
+            assert!(matches!(
+                group
+                    .process_incoming_message_with_rule(
+                        rejoin.commit.clone(),
+                        test_rule(Some(MemberCommitVerdict::Refused), true)
+                    )
+                    .unwrap(),
+                ProcessedMessage::Commit { committer_user_uuid, removed_self: false, .. }
+                    if committer_user_uuid == Some(bob.uuid.clone())
+            ));
+        }
     }
 
     #[test]
@@ -2744,6 +2914,151 @@ mod tests {
             DUCKCOUNT_GROUP_IDS.nonce_group_id(&extensions[0].extension_data)
         );
         assert_eq!(extensions[1].extension_data, b"payload");
+    }
+
+    /// A GroupInfo extension of a type no DuckCount extension takes, standing
+    /// in for another product's.
+    fn product_extensions() -> ExtensionList {
+        [Extension::new(
+            ExtensionType::new(0xF0AB),
+            b"product".to_vec(),
+        )]
+        .into_iter()
+        .collect()
+    }
+
+    /// The types of `extensions`, in the order they are signed.
+    fn extension_types(extensions: &ExtensionList) -> Vec<ExtensionType> {
+        extensions
+            .iter()
+            .map(|extension| extension.extension_type)
+            .collect()
+    }
+
+    #[test]
+    fn test_a_welcome_carries_the_group_info_extensions_its_committer_handed() {
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+        let carol = TestUser::new();
+
+        let channel = alice
+            .client
+            .create_group_with_extensions(None, vec![bob.invitation()], product_extensions())
+            .unwrap();
+
+        let contents = bob
+            .client
+            .inspect_welcome_contents(channel.welcome.clone(), None)
+            .unwrap();
+
+        assert_eq!(contents.committer_user_uuid, alice.uuid);
+        assert_eq!(contents.member_uuids, uuids(&[&alice]));
+        assert_eq!(
+            extension_types(&contents.group_info_extensions),
+            [
+                ExtensionType::new(0xF0DD),
+                ExtensionType::new(0xF0AB),
+                ExtensionType::RATCHET_TREE,
+            ]
+        );
+        assert_eq!(contents.group_info_extensions[1].extension_data, b"product");
+
+        // None of DuckCount's payload, which no extension of its type carries.
+        assert_eq!(
+            bob.client
+                .inspect_welcome(channel.welcome, None)
+                .unwrap()
+                .welcome_payload,
+            None
+        );
+
+        // DuckCount's payload is one such extension, read back from it.
+        let group_uuid = new_group_uuid();
+
+        let creation = alice
+            .client
+            .create_group(
+                Some(group_uuid.clone()),
+                vec![bob.invitation()],
+                Some(b"payload".to_vec()),
+            )
+            .unwrap();
+
+        let contents = bob
+            .client
+            .inspect_welcome_contents(creation.welcome, Some(group_uuid.clone()))
+            .unwrap();
+
+        assert_eq!(
+            extension_types(&contents.group_info_extensions),
+            [ExtensionType::new(0xF0DC), ExtensionType::RATCHET_TREE]
+        );
+        assert_eq!(
+            welcome_payload(&contents.group_info_extensions),
+            Some(b"payload".to_vec())
+        );
+
+        // An addition hands them the same way.
+        let alice_group = alice.client.load_group(creation.mls_group_id).unwrap();
+
+        let addition = alice_group
+            .add_members_with_extensions(vec![carol.invitation()], product_extensions())
+            .unwrap();
+
+        let contents = carol
+            .client
+            .inspect_welcome_contents(addition.welcome, Some(group_uuid))
+            .unwrap();
+
+        assert_eq!(
+            extension_types(&contents.group_info_extensions),
+            [ExtensionType::new(0xF0AB), ExtensionType::RATCHET_TREE]
+        );
+    }
+
+    #[test]
+    fn test_a_group_info_extension_of_the_nonce_s_type_is_refused_before_anything_is_done() {
+        // Set after the nonce, it would replace it, and a joiner read it as
+        // the nonce.
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+        let carol = TestUser::new();
+
+        let clashing = || -> ExtensionList {
+            [Extension::new(CHANNEL_NONCE_EXTENSION, vec![0; 32])]
+                .into_iter()
+                .collect()
+        };
+
+        for group_uuid in [None, Some(new_group_uuid())] {
+            let invitation = bob.invitation();
+            let before = alice.store.records();
+
+            assert!(matches!(
+                alice
+                    .client
+                    .create_group_with_extensions(group_uuid, vec![invitation], clashing())
+                    .unwrap_err(),
+                MlsError::ProtocolFailed(_)
+            ));
+
+            assert_eq!(alice.store.records(), before);
+        }
+
+        let groups = establish_group(&alice, &[&bob]);
+
+        let invitation = carol.invitation();
+        let before = alice.store.records();
+
+        assert!(matches!(
+            groups[0]
+                .add_members_with_extensions(vec![invitation], clashing())
+                .unwrap_err(),
+            MlsError::ProtocolFailed(_)
+        ));
+
+        assert_eq!(alice.store.records(), before);
+        assert!(!groups[0].has_pending_commit().unwrap());
     }
 
     #[test]

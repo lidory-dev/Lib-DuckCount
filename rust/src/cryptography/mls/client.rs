@@ -33,7 +33,7 @@ use crate::cryptography::mls::{
     },
     types::{
         GroupCreation, GroupRejoin, InviteeKeyPackage, KeyPackageBundle, VouchedMember,
-        WelcomeInspection,
+        WelcomeContents, WelcomeInspection,
     },
 };
 #[cfg(doc)]
@@ -398,64 +398,11 @@ impl MlsClient {
         invitees: Vec<InviteeKeyPackage>,
         welcome_payload: Option<Vec<u8>>,
     ) -> Result<GroupCreation, MlsError> {
-        // This user counts. Before anything else, so that a list the host let
-        // grow too long costs nothing, not even a pin.
-        if invitees.len() + 1 > self.profile.group_state_limits.max_members {
-            return Err(MlsError::TooManyMembers);
-        }
-
-        // A group of this user alone would have no Welcome to send, and the
-        // DuckCount API refuses to create one.
-        if invitees.is_empty() {
-            return Err(MlsError::ProtocolFailed(
-                "A group is created with at least one invitee.".to_string(),
-            ));
-        }
-
-        let invitees = validate_invitees(invitees)?;
-
-        let client = self.client.lock().map_err(|_| MlsError::LockPoisoned)?;
-
-        let (group_id, mut group_info_extensions) = self
-            .profile
-            .group_ids
-            .new_mls_group_id(group_uuid.as_deref());
-
-        let mut group = client.create_group_with_id(
-            group_id.clone(),
-            ExtensionList::default(),
-            ExtensionList::default(),
-            None,
-        )?;
-
-        group_info_extensions.append(welcome_payload_extensions(welcome_payload));
-
-        let mut commit_builder = group
-            .commit_builder()
-            .set_group_info_ext(group_info_extensions);
-
-        for invitee in &invitees {
-            commit_builder = commit_builder.add_member(invitee.key_package.clone())?;
-        }
-
-        let commit_output = commit_builder.build()?;
-
-        // Checked before anything is persisted: a group whose Welcome does not
-        // open for every invitee is unusable, and failing here leaves no
-        // orphaned state behind for the host to clean up blind.
-        let welcome = shared_welcome(&commit_output.welcome_messages, &invitees)?;
-
-        pin_invitees(&self.pins, &invitees)?;
-
-        // Applying immediately is safe here, and only here: this user is the
-        // only member, so no other view of the group can diverge from it.
-        group.apply_pending_commit()?;
-        store(&mut group)?;
-
-        Ok(GroupCreation {
-            mls_group_id: group_id,
-            welcome,
-        })
+        self.create_group_with_extensions(
+            group_uuid,
+            invitees,
+            welcome_payload_extensions(welcome_payload),
+        )
     }
 
     /// Reads what a Welcome says without joining the group it is for.
@@ -519,17 +466,12 @@ impl MlsClient {
         welcome: Vec<u8>,
         expected_group_uuid: Option<String>,
     ) -> Result<WelcomeInspection, MlsError> {
-        let client = self.client.lock().map_err(|_| MlsError::LockPoisoned)?;
-
-        let opened = self.open_welcome(&client, welcome, expected_group_uuid.as_deref())?;
+        let contents = self.inspect_welcome_contents(welcome, expected_group_uuid)?;
 
         Ok(WelcomeInspection {
-            committer_user_uuid: opened.committer_user_uuid,
-            member_uuids: peers(&opened.group)?
-                .into_iter()
-                .map(|(user_uuid, _)| user_uuid)
-                .collect(),
-            welcome_payload: opened.welcome_payload,
+            committer_user_uuid: contents.committer_user_uuid,
+            member_uuids: contents.member_uuids,
+            welcome_payload: welcome_payload(&contents.group_info_extensions),
         })
     }
 
@@ -1002,7 +944,7 @@ impl std::fmt::Debug for MlsClient {
 struct OpenedWelcome {
     group: Group<DuckCountMlsConfig>,
     committer_user_uuid: String,
-    welcome_payload: Option<Vec<u8>>,
+    group_info_extensions: ExtensionList,
 }
 
 impl MlsClient {
@@ -1039,6 +981,111 @@ impl MlsClient {
         signature_key::save(&store, &sealing_key, &user_uuid, &signature_key_pair)?;
 
         Self::assemble(user_uuid, store, sealing_key, signature_key_pair, profile)
+    }
+
+    /// [`create_group`](Self::create_group), handing the invitees
+    /// `group_info_extensions` in the GroupInfo their Welcome carries rather
+    /// than DuckCount's payload, after those the group's id needs.
+    ///
+    /// # Errors
+    ///
+    /// As [`create_group`](Self::create_group), and:
+    ///
+    /// * `MlsError::ProtocolFailed` - If `group_info_extensions` holds one of
+    ///   the type a group's nonce travels in, see
+    ///   [`GroupIdScheme::check_group_info_extensions`](crate::cryptography::mls::group_id::GroupIdScheme::check_group_info_extensions).
+    ///   Nothing is done.
+    pub fn create_group_with_extensions(
+        &self,
+        group_uuid: Option<String>,
+        invitees: Vec<InviteeKeyPackage>,
+        group_info_extensions: ExtensionList,
+    ) -> Result<GroupCreation, MlsError> {
+        // This user counts. Before anything else, so that a list the host let
+        // grow too long costs nothing, not even a pin.
+        if invitees.len() + 1 > self.profile.group_state_limits.max_members {
+            return Err(MlsError::TooManyMembers);
+        }
+
+        // A group of this user alone would have no Welcome to send, and the
+        // DuckCount API refuses to create one.
+        if invitees.is_empty() {
+            return Err(MlsError::ProtocolFailed(
+                "A group is created with at least one invitee.".to_string(),
+            ));
+        }
+
+        self.profile
+            .group_ids
+            .check_group_info_extensions(&group_info_extensions)?;
+
+        let invitees = validate_invitees(invitees)?;
+
+        let client = self.client.lock().map_err(|_| MlsError::LockPoisoned)?;
+
+        let (group_id, mut extensions) = self
+            .profile
+            .group_ids
+            .new_mls_group_id(group_uuid.as_deref());
+
+        let mut group = client.create_group_with_id(
+            group_id.clone(),
+            ExtensionList::default(),
+            ExtensionList::default(),
+            None,
+        )?;
+
+        extensions.append(group_info_extensions);
+
+        let mut commit_builder = group.commit_builder().set_group_info_ext(extensions);
+
+        for invitee in &invitees {
+            commit_builder = commit_builder.add_member(invitee.key_package.clone())?;
+        }
+
+        let commit_output = commit_builder.build()?;
+
+        // Checked before anything is persisted: a group whose Welcome does not
+        // open for every invitee is unusable, and failing here leaves no
+        // orphaned state behind for the host to clean up blind.
+        let welcome = shared_welcome(&commit_output.welcome_messages, &invitees)?;
+
+        pin_invitees(&self.pins, &invitees)?;
+
+        // Applying immediately is safe here, and only here: this user is the
+        // only member, so no other view of the group can diverge from it.
+        group.apply_pending_commit()?;
+        store(&mut group)?;
+
+        Ok(GroupCreation {
+            mls_group_id: group_id,
+            welcome,
+        })
+    }
+
+    /// [`inspect_welcome`](Self::inspect_welcome), reading every GroupInfo
+    /// extension the Welcome carries rather than DuckCount's payload.
+    ///
+    /// # Errors
+    ///
+    /// As [`inspect_welcome`](Self::inspect_welcome).
+    pub fn inspect_welcome_contents(
+        &self,
+        welcome: Vec<u8>,
+        expected_group_uuid: Option<String>,
+    ) -> Result<WelcomeContents, MlsError> {
+        let client = self.client.lock().map_err(|_| MlsError::LockPoisoned)?;
+
+        let opened = self.open_welcome(&client, welcome, expected_group_uuid.as_deref())?;
+
+        Ok(WelcomeContents {
+            committer_user_uuid: opened.committer_user_uuid,
+            member_uuids: peers(&opened.group)?
+                .into_iter()
+                .map(|(user_uuid, _)| user_uuid)
+                .collect(),
+            group_info_extensions: opened.group_info_extensions,
+        })
     }
 
     /// Joins the group `welcome` is for in memory, through every check a join
@@ -1101,7 +1148,7 @@ impl MlsClient {
         Ok(OpenedWelcome {
             group,
             committer_user_uuid,
-            welcome_payload: welcome_payload(&new_member_info.group_info_extensions),
+            group_info_extensions: new_member_info.group_info_extensions,
         })
     }
 

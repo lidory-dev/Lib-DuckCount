@@ -29,6 +29,8 @@
 //! assumption the vault design already makes).
 
 pub mod client;
+mod commit_policy;
+pub mod commit_rule;
 pub mod config;
 pub mod group;
 pub mod group_expense;

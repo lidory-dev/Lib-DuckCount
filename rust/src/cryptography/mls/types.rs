@@ -1,8 +1,11 @@
-//! Values crossing the uniffi boundary.
+//! Values crossing the uniffi boundary, and [`WelcomeContents`], which the
+//! Rust API reads a Welcome into instead.
 //!
 //! Every byte vector here is a serialised MLS message. The host relays them to
 //! the DuckCount API verbatim (Base64 encoded by the transport layer) and never
 //! needs to look inside.
+
+use mls_rs::ExtensionList;
 
 /// A key package fetched from the server, together with the user it belongs to.
 ///
@@ -112,6 +115,25 @@ pub struct WelcomeInspection {
     ///
     /// [`MlsClient::create_group`]: crate::cryptography::mls::client::MlsClient::create_group
     pub welcome_payload: Option<Vec<u8>>,
+}
+
+/// What a Welcome says, read without joining the group it is for, see
+/// [`MlsClient::inspect_welcome_contents`].
+///
+/// [`MlsClient::inspect_welcome_contents`]: crate::cryptography::mls::client::MlsClient::inspect_welcome_contents
+#[derive(Debug)]
+pub struct WelcomeContents {
+    /// UUID of the member whose Commit added this user, as the group's tree
+    /// names them: the one who wrote the Welcome and signed what it carries.
+    pub committer_user_uuid: String,
+    /// The UUIDs of every member other than this user, sorted, as the tree
+    /// the Welcome carries names them.
+    pub member_uuids: Vec<String>,
+    /// The extensions of the GroupInfo the Welcome carries, signed by its
+    /// committer and encrypted under a secret of the epoch it opens: those
+    /// the group's id is checked with, those the committer handed the
+    /// members it adds, and the ratchet tree.
+    pub group_info_extensions: ExtensionList,
 }
 
 /// Key packages ready to be published with `PUT /users/{uuid}/key-package`.

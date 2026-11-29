@@ -142,8 +142,8 @@ impl IdentityProvider for PinningIdentityProvider {
         // removes and the one it seats, before `validate_member` sees the
         // latter: the resync a member rejoins with after a log-out. Its
         // committer has to come back as who they were, under the key they
-        // had, which the commit policy checks first, see `allows_rejoin` in
-        // `config.rs`, so that this agrees.
+        // had, which is checked first, see `allows_rejoin` in `config.rs`, so
+        // that this agrees.
         Ok(
             user_uuid_from(&predecessor.credential)? == user_uuid_from(&successor.credential)?
                 && predecessor.signature_key == successor.signature_key,

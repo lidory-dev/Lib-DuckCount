@@ -81,14 +81,15 @@ use mls_rs::group::proposal::Proposal;
 use mls_rs::group::{
     ApplicationMessageDescription, CommitEffect, ContentType, ReceivedMessage, Sender,
 };
-use mls_rs::{Group, MlsMessage, MlsMessageDescription, WireFormat};
+use mls_rs::{ExtensionList, Group, MlsMessage, MlsMessageDescription, WireFormat};
 use mls_rs_core::crypto::SignaturePublicKey;
 
 #[cfg(doc)]
 use crate::cryptography::mls::MAX_GROUP_MEMBERS;
 use crate::cryptography::mls::{
     MlsError, MlsProfile,
-    config::{DuckCountMlsConfig, with_commit_policy},
+    commit_rule::CommitRule,
+    config::{DuckCountMlsConfig, with_commit_rule},
     identity::{credential::user_uuid_from, fingerprint::fingerprint},
     invitation::{pin_invitees, shared_welcome, validate_invitees, welcome_payload_extensions},
     storage::{
@@ -480,58 +481,7 @@ impl MlsGroup {
         invitees: Vec<InviteeKeyPackage>,
         welcome_payload: Option<Vec<u8>>,
     ) -> Result<AddMembersOutput, MlsError> {
-        let mut group = self.locked()?;
-
-        // Before anything is built: refused once built, the Commit would stay
-        // pending in memory, and stop this group making any other.
-        if invitees.is_empty() {
-            return Err(MlsError::ProtocolFailed(
-                "A commit adding nobody produces no Welcome.".to_string(),
-            ));
-        }
-
-        // mls-rs commits every proposal held for the epoch along with the
-        // invitees, and any member can have proposed adding somebody: the
-        // Commit would add them too, uncounted, and the Welcome open for them.
-        if group
-            .get_cached_proposals()
-            .iter()
-            .any(|cached| matches!(cached.proposal(), Proposal::Add(_)))
-        {
-            return Err(MlsError::UnexpectedMembers);
-        }
-
-        let member_count = member_count(&group) + invitees.len();
-
-        if member_count > self.profile.group_state_limits.max_members {
-            return Err(MlsError::TooManyMembers);
-        }
-
-        let invitees = validate_invitees(invitees)?;
-
-        let mut commit_builder = group
-            .commit_builder()
-            .set_group_info_ext(welcome_payload_extensions(welcome_payload));
-
-        for invitee in &invitees {
-            commit_builder = commit_builder.add_member(invitee.key_package.clone())?;
-        }
-
-        let commit_output = commit_builder.build()?;
-
-        // Checked before anything is persisted, as in `MlsClient::create_group`.
-        let welcome = shared_welcome(&commit_output.welcome_messages, &invitees)?;
-
-        pin_invitees(&self.pins, &invitees)?;
-
-        // As the group the Commit makes: the state it keeps pending is that
-        // group's, beside the one it is now.
-        store_within(&mut group, Allowance::BuildingCommit(member_count))?;
-
-        Ok(AddMembersOutput {
-            commit: commit_output.commit_message.to_bytes()?,
-            welcome,
-        })
+        self.add_members_with_extensions(invitees, welcome_payload_extensions(welcome_payload))
     }
 
     /// Removes members from the group.
@@ -835,80 +785,10 @@ impl MlsGroup {
         message: Vec<u8>,
         policy: Option<CommitPolicy>,
     ) -> Result<ProcessedMessage, MlsError> {
-        let message = MlsMessage::from_bytes(&message).map_err(|_| MlsError::InvalidMessage)?;
-
-        // Members encrypt their commits and proposals as well as their application
-        // messages (see `mls_rules` in config.rs), so one never sends a PublicMessage.
-        // What arrives as one comes from outside the group: mls-rs takes in an Add
-        // proposal from a would-be member, signed by nothing but the key package it
-        // carries and needing only the group id and epoch, which travel in the clear.
-        // Kept pending, it would stop the group sending anything until committed.
-        //
-        // But for a Commit from outside the group, which RFC 9420 has travel as a
-        // PublicMessage: a member coming back after a log-out took their state
-        // rejoins with one, see `MlsClient::rejoin_group`. It is let through where a
-        // policy is held alone, a group the DuckCount API holds, and the policy then
-        // takes nothing from outside the group but a member's resync of their own
-        // leaf, see `allows_rejoin` in config.rs. A channel or a contact request,
-        // whose members never change, takes none.
-        let is_external_commit = matches!(
-            message.description(),
-            MlsMessageDescription::PublicProtocolMessage {
-                content_type: ContentType::Commit,
-                sender: Sender::NewMemberCommit,
-                ..
-            }
-        );
-
-        if message.wire_format() != WireFormat::PrivateMessage
-            && !(policy.is_some() && is_external_commit)
-        {
-            return Err(MlsError::InvalidMessage);
-        }
-
-        let refuses_proposals = policy.is_some();
-
-        self.change_and_store(|group| {
-            let received = with_commit_policy(policy, || group.process_incoming_message(message))?;
-
-            let processed = match received {
-                ReceivedMessage::ApplicationMessage(description) => {
-                    let read = self.application_message(group, &description)?;
-
-                    ProcessedMessage::ApplicationMessage {
-                        sender_user_uuid: read.sender_user_uuid,
-                        payload: read.payload,
-                        is_sender_pinned: read.is_sender_pinned,
-                    }
-                }
-                ReceivedMessage::Commit(description) => ProcessedMessage::Commit {
-                    // Read once mls-rs has processed the Commit, from the leaf
-                    // it was sent from, which is still the committer's: mls-rs
-                    // refuses a Commit removing its own committer, and lets a
-                    // member's leaf pass to nobody else, see `valid_successor`
-                    // in `pinning_provider.rs`. A member rejoining from outside
-                    // the group is read from the leaf they took, which mls-rs
-                    // names as the one the Commit was sent from.
-                    committer_user_uuid: Self::member_uuid(group, description.committer),
-                    epoch: group.current_epoch(),
-                    removed_self: matches!(description.effect, CommitEffect::Removed { .. }),
-                },
-                ReceivedMessage::Proposal(_) if refuses_proposals => {
-                    return Err(MlsError::UnauthorizedChange);
-                }
-                ReceivedMessage::Proposal(description) => ProcessedMessage::Proposal {
-                    sender_user_uuid: match description.sender {
-                        mls_rs::group::ProposalSender::Member(index) => {
-                            Self::member_uuid(group, index)
-                        }
-                        _ => None,
-                    },
-                },
-                _ => ProcessedMessage::Ignored,
-            };
-
-            Ok(processed)
-        })
+        self.process_incoming_message_with_rule(
+            message,
+            policy.map(|policy| Box::new(policy) as Box<dyn CommitRule>),
+        )
     }
 
     /// Reads one application message, refusing anything else before it can
@@ -1058,6 +938,178 @@ impl MlsGroup {
             pins,
             profile,
         }
+    }
+
+    /// [`add_members`](Self::add_members), handing the new members
+    /// `group_info_extensions` in the GroupInfo their Welcome carries rather
+    /// than DuckCount's payload. The members already in the group can read
+    /// them too.
+    ///
+    /// # Errors
+    ///
+    /// As [`add_members`](Self::add_members), and:
+    ///
+    /// * `MlsError::ProtocolFailed` - If `group_info_extensions` holds one of
+    ///   the type a group's nonce travels in, see
+    ///   [`GroupIdScheme::check_group_info_extensions`](crate::cryptography::mls::group_id::GroupIdScheme::check_group_info_extensions).
+    ///   Nothing is built.
+    pub fn add_members_with_extensions(
+        &self,
+        invitees: Vec<InviteeKeyPackage>,
+        group_info_extensions: ExtensionList,
+    ) -> Result<AddMembersOutput, MlsError> {
+        let mut group = self.locked()?;
+
+        // Before anything is built: refused once built, the Commit would stay
+        // pending in memory, and stop this group making any other.
+        if invitees.is_empty() {
+            return Err(MlsError::ProtocolFailed(
+                "A commit adding nobody produces no Welcome.".to_string(),
+            ));
+        }
+
+        self.profile
+            .group_ids
+            .check_group_info_extensions(&group_info_extensions)?;
+
+        // mls-rs commits every proposal held for the epoch along with the
+        // invitees, and any member can have proposed adding somebody: the
+        // Commit would add them too, uncounted, and the Welcome open for them.
+        if group
+            .get_cached_proposals()
+            .iter()
+            .any(|cached| matches!(cached.proposal(), Proposal::Add(_)))
+        {
+            return Err(MlsError::UnexpectedMembers);
+        }
+
+        let member_count = member_count(&group) + invitees.len();
+
+        if member_count > self.profile.group_state_limits.max_members {
+            return Err(MlsError::TooManyMembers);
+        }
+
+        let invitees = validate_invitees(invitees)?;
+
+        let mut commit_builder = group
+            .commit_builder()
+            .set_group_info_ext(group_info_extensions);
+
+        for invitee in &invitees {
+            commit_builder = commit_builder.add_member(invitee.key_package.clone())?;
+        }
+
+        let commit_output = commit_builder.build()?;
+
+        // Checked before anything is persisted, as in `MlsClient::create_group`.
+        let welcome = shared_welcome(&commit_output.welcome_messages, &invitees)?;
+
+        pin_invitees(&self.pins, &invitees)?;
+
+        // As the group the Commit makes: the state it keeps pending is that
+        // group's, beside the one it is now.
+        store_within(&mut group, Allowance::BuildingCommit(member_count))?;
+
+        Ok(AddMembersOutput {
+            commit: commit_output.commit_message.to_bytes()?,
+            welcome,
+        })
+    }
+
+    /// [`process_incoming_message`](Self::process_incoming_message), holding
+    /// the group to `rule` rather than to a [`CommitPolicy`].
+    ///
+    /// With a rule, every Proposal is refused, a member's Commit from within
+    /// the group is taken as the rule judges it, see
+    /// [`CommitRule::judge_member_commit`], and a Commit from outside the
+    /// group only as a member's resync of their own leaf, where the rule
+    /// allows one, see [`CommitRule::allows_resync`]. Without one, any
+    /// member's Commit is applied and their Proposals kept, and nothing from
+    /// outside the group is taken.
+    ///
+    /// # Errors
+    ///
+    /// As [`process_incoming_message`](Self::process_incoming_message), with
+    /// `rule` for `policy`, and any error the rule refuses a Commit with.
+    pub fn process_incoming_message_with_rule(
+        &self,
+        message: Vec<u8>,
+        rule: Option<Box<dyn CommitRule>>,
+    ) -> Result<ProcessedMessage, MlsError> {
+        let message = MlsMessage::from_bytes(&message).map_err(|_| MlsError::InvalidMessage)?;
+
+        // Members encrypt their commits and proposals as well as their application
+        // messages (see `mls_rules` in config.rs), so one never sends a PublicMessage.
+        // What arrives as one comes from outside the group: mls-rs takes in an Add
+        // proposal from a would-be member, signed by nothing but the key package it
+        // carries and needing only the group id and epoch, which travel in the clear.
+        // Kept pending, it would stop the group sending anything until committed.
+        //
+        // But for a Commit from outside the group, which RFC 9420 has travel as a
+        // PublicMessage: a member coming back after a log-out took their state
+        // rejoins with one, see `MlsClient::rejoin_group`. It is let through where a
+        // rule is held alone, as for a group the DuckCount API holds, and nothing is
+        // then taken from outside the group but a member's resync of their own leaf,
+        // see `allows_rejoin` in config.rs. A channel or a contact request, whose
+        // members never change, takes none.
+        let is_external_commit = matches!(
+            message.description(),
+            MlsMessageDescription::PublicProtocolMessage {
+                content_type: ContentType::Commit,
+                sender: Sender::NewMemberCommit,
+                ..
+            }
+        );
+
+        if message.wire_format() != WireFormat::PrivateMessage
+            && !(rule.is_some() && is_external_commit)
+        {
+            return Err(MlsError::InvalidMessage);
+        }
+
+        let refuses_proposals = rule.is_some();
+
+        self.change_and_store(|group| {
+            let received = with_commit_rule(rule, || group.process_incoming_message(message))?;
+
+            let processed = match received {
+                ReceivedMessage::ApplicationMessage(description) => {
+                    let read = self.application_message(group, &description)?;
+
+                    ProcessedMessage::ApplicationMessage {
+                        sender_user_uuid: read.sender_user_uuid,
+                        payload: read.payload,
+                        is_sender_pinned: read.is_sender_pinned,
+                    }
+                }
+                ReceivedMessage::Commit(description) => ProcessedMessage::Commit {
+                    // Read once mls-rs has processed the Commit, from the leaf
+                    // it was sent from, which is still the committer's: mls-rs
+                    // refuses a Commit removing its own committer, and lets a
+                    // member's leaf pass to nobody else, see `valid_successor`
+                    // in `pinning_provider.rs`. A member rejoining from outside
+                    // the group is read from the leaf they took, which mls-rs
+                    // names as the one the Commit was sent from.
+                    committer_user_uuid: Self::member_uuid(group, description.committer),
+                    epoch: group.current_epoch(),
+                    removed_self: matches!(description.effect, CommitEffect::Removed { .. }),
+                },
+                ReceivedMessage::Proposal(_) if refuses_proposals => {
+                    return Err(MlsError::UnauthorizedChange);
+                }
+                ReceivedMessage::Proposal(description) => ProcessedMessage::Proposal {
+                    sender_user_uuid: match description.sender {
+                        mls_rs::group::ProposalSender::Member(index) => {
+                            Self::member_uuid(group, index)
+                        }
+                        _ => None,
+                    },
+                },
+                _ => ProcessedMessage::Ignored,
+            };
+
+            Ok(processed)
+        })
     }
 
     /// Runs `change` on the group and stores what it did, leaving the group as

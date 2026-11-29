@@ -9,14 +9,13 @@
 //! "restore" them by accident.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::time::Duration;
 
 use mls_rs::client_builder::{
     BaseConfig, PaddingMode, WithCryptoProvider, WithGroupStateStorage, WithIdentityProvider,
     WithKeyPackageRepo, WithMlsRules,
 };
-use mls_rs::group::{GroupContext, Member, Roster};
+use mls_rs::group::{GroupContext, Roster};
 use mls_rs::identity::SigningIdentity;
 use mls_rs::mls_rules::{
     CommitDirection, CommitOptions, CommitSource, EncryptionOptions, ProposalBundle, ProposalSource,
@@ -27,9 +26,9 @@ use mls_rs_crypto_awslc::AwsLcCryptoProvider;
 
 use crate::cryptography::mls::{
     CIPHER_SUITE, MlsError,
+    commit_rule::{CommitRule, MemberCommitVerdict},
     identity::{credential::user_uuid_from, pinning_provider::PinningIdentityProvider},
     storage::{group_state::SealedGroupStateStorage, key_package::SealedKeyPackageStorage},
-    types::CommitPolicy,
 };
 
 /// How long a generated key package stays valid.
@@ -129,7 +128,7 @@ pub fn mls_rules() -> DuckCountMlsRules {
 }
 
 /// The protocol rules of [`mls_rules`]: the options it sets, and on receipt,
-/// the commit policy the host holds the group to, see `with_commit_policy`.
+/// the commit rule the host holds the group to, see `with_commit_rule`.
 #[derive(Clone, Debug)]
 pub struct DuckCountMlsRules {
     commit_options: CommitOptions,
@@ -139,10 +138,10 @@ pub struct DuckCountMlsRules {
 impl MlsRules for DuckCountMlsRules {
     type Error = MlsError;
 
-    /// Refuses a received Commit the commit policy the host named, if any,
-    /// does not allow, see `allows`, and lets every other Commit a member
-    /// sends from within the group through as it is, as mls-rs's own rules
-    /// do.
+    /// Refuses a received Commit the commit rule the host named, if any,
+    /// does not allow, see [`CommitRule::judge_member_commit`], and lets
+    /// every other Commit a member sends from within the group through as it
+    /// is, as mls-rs's own rules do.
     ///
     /// mls-rs asks this once it has authenticated the Commit, and before it
     /// checks anything the Commit carries: the identity of each member it
@@ -152,13 +151,15 @@ impl MlsRules for DuckCountMlsRules {
     /// whom it names: an `IdentityKeyMismatch` for a contact of the receiver,
     /// say, which tells of a key that contact never changed.
     ///
-    /// A Commit the policy takes from a member other than the creator has
-    /// the leaf its update path carries held to theirs from then on, see
+    /// A Commit the rule takes holding its committer's leaf, as DuckCount's
+    /// takes one from a member other than the creator, has the leaf its
+    /// update path carries held to theirs from then on, see
     /// `check_member_committer_leaf`.
     ///
     /// A Commit from outside the group, an external commit, is taken only
-    /// where a policy is held, and only as the resync of a member's own leaf,
-    /// see `allows_rejoin`: the one a member who lost their state to a
+    /// where a rule allowing a resync is held, see
+    /// [`CommitRule::allows_resync`], and only as the resync of a member's own
+    /// leaf, see `allows_rejoin`: the one a member who lost their state to a
     /// log-out comes back with. Anything else from outside the group is
     /// refused alike, a new member seating themselves, a member's leaf taken
     /// by somebody else, or by the member under another signature key, as an
@@ -175,10 +176,10 @@ impl MlsRules for DuckCountMlsRules {
     /// any proposal of a type some member does not support, as every custom
     /// one is, no DuckCount leaf supporting any.
     ///
-    /// Without a policy, nothing from outside the group is taken: no
+    /// Without a rule, nothing from outside the group is taken: no
     /// PublicMessage gets this far there, see
-    /// `MlsGroup::process_incoming_message`, and were one to, it would be
-    /// refused here.
+    /// `MlsGroup::process_incoming_message_with_rule`, and were one to, it
+    /// would be refused here.
     fn filter_proposals(
         &self,
         direction: CommitDirection,
@@ -188,28 +189,24 @@ impl MlsRules for DuckCountMlsRules {
         proposals: ProposalBundle,
     ) -> Result<ProposalBundle, MlsError> {
         // A Commit from outside the group comes as a PublicMessage, which
-        // `MlsGroup::process_incoming_message` lets through only where a policy
-        // is held, and only as such a Commit.
+        // `MlsGroup::process_incoming_message_with_rule` lets through only
+        // where a rule is held, and only as such a Commit.
         if direction == CommitDirection::Receive
             && let CommitSource::ExistingMember(committer) = &source
         {
-            let member_committer = COMMIT_POLICY.with_borrow(|policy| -> Result<_, MlsError> {
-                let Some(policy) = policy else {
+            let member_committer = COMMIT_RULE.with_borrow(|rule| -> Result<_, MlsError> {
+                let Some(rule) = rule else {
                     return Ok(None);
                 };
 
-                if !allows(policy, committer, current_roster, &proposals)? {
-                    return Err(MlsError::UnauthorizedChange);
-                }
-
-                let committer_uuid = user_uuid_from(&committer.signing_identity.credential)?;
-
-                Ok(
-                    (committer_uuid != policy.creator_uuid).then(|| MemberCommitter {
-                        user_uuid: committer_uuid,
+                match rule.judge_member_commit(committer, current_roster, &proposals)? {
+                    MemberCommitVerdict::Refused => Err(MlsError::UnauthorizedChange),
+                    MemberCommitVerdict::Allowed => Ok(None),
+                    MemberCommitVerdict::AllowedHoldingLeaf => Ok(Some(MemberCommitter {
+                        user_uuid: user_uuid_from(&committer.signing_identity.credential)?,
                         signature_key: committer.signing_identity.signature_key.clone(),
-                    }),
-                )
+                    })),
+                }
             })?;
 
             MEMBER_COMMITTER.set(member_committer);
@@ -218,10 +215,10 @@ impl MlsRules for DuckCountMlsRules {
         if direction == CommitDirection::Receive
             && let CommitSource::NewMember(committer) = &source
         {
-            let rejoined = COMMIT_POLICY.with_borrow(|policy| {
-                policy
-                    .as_ref()
-                    .and_then(|policy| allows_rejoin(policy, committer, current_roster, &proposals))
+            let rejoined = COMMIT_RULE.with_borrow(|rule| {
+                rule.as_ref()
+                    .filter(|rule| rule.allows_resync())
+                    .and_then(|_| allows_rejoin(committer, current_roster, &proposals))
             });
 
             let Some(rejoined) = rejoined else {
@@ -252,79 +249,9 @@ impl MlsRules for DuckCountMlsRules {
     }
 }
 
-/// Whether `policy` lets `committer` commit `proposals` to a group whose
-/// members are `roster`, as they were before the Commit.
-///
-/// The creator commits whatever they change. Anybody else commits only the
-/// removal of the members `policy` names as departed, and of all of them:
-/// Remove proposals and nothing else, at least one, the leaves they remove
-/// held by exactly those members. That is what lets a departed member be cut
-/// off while the creator's phone is offline, and nothing more: no other
-/// member adds anybody, removes anybody still in the group, or changes what
-/// the group context holds. A Commit removing nobody is refused too: every
-/// Commit takes the one epoch the DuckCount API stores a Commit for, which
-/// the creator's next change would otherwise have, and a member removing
-/// nobody has no reason to.
-///
-/// The members named are the ones the DuckCount API stored the Commit with,
-/// once it had checked they had departed, and which it counts as removed by
-/// it from then on. A Commit removing only some of them would leave in the
-/// tree the leaf of a member the server no longer lists as departed, which
-/// nobody could then remove, so it is refused as one removing somebody else
-/// is. The server names nobody with any other message, so a Commit it stored
-/// any other way is refused whatever it removes. Each user holds one leaf, so
-/// comparing the users removed compares the leaves; the order they are named
-/// in does not matter, nor a user named twice.
-///
-/// The update path every Commit carries gives its committer a new leaf, which
-/// has to name them and hold the signature key their leaf had, see
-/// [`check_member_committer_leaf`].
-///
-/// # Errors
-///
-/// * `MlsError::InvalidCredential` - If the committer's credential is
-///   malformed.
-fn allows(
-    policy: &CommitPolicy,
-    committer: &Member,
-    roster: &Roster,
-    proposals: &ProposalBundle,
-) -> Result<bool, MlsError> {
-    if user_uuid_from(&committer.signing_identity.credential)? == policy.creator_uuid {
-        return Ok(true);
-    }
-
-    let removals = proposals.remove_proposals();
-
-    if removals.is_empty() || removals.len() != proposals.length() {
-        return Ok(false);
-    }
-
-    // A leaf nobody holds, which mls-rs refuses once it gets to the removal,
-    // is held by nobody departed either: refused here, it is refused as
-    // anything else this committer may not commit is.
-    let removed = removals
-        .iter()
-        .map(|removal| {
-            roster
-                .member_with_index(removal.proposal.to_remove())
-                .ok()
-                .and_then(|member| user_uuid_from(&member.signing_identity.credential).ok())
-        })
-        .collect::<Option<HashSet<_>>>();
-
-    let departed = policy
-        .departed_uuids
-        .iter()
-        .cloned()
-        .collect::<HashSet<_>>();
-
-    Ok(removed.is_some_and(|removed| removed == departed))
-}
-
 /// The member `committer`, who commits from outside a group whose members are
-/// `roster`, as they were before the Commit, comes back as, if `policy` lets
-/// them commit `proposals`: `None` if it does not.
+/// `roster`, as they were before the Commit, comes back as, if they may commit
+/// `proposals`: `None` if they may not.
 ///
 /// A log-out takes with it everything a device held of its groups, its MLS
 /// state included, and the only way back into a group is from outside it:
@@ -347,21 +274,20 @@ fn allows(
 /// anybody, and from taking a member's leaf under another key, the one way it
 /// could have read what the group writes.
 ///
-/// It is refused where the server stored it with departed members, which no
-/// resync removes: the server names them only with a removal of the departed
-/// committed by a member, see `allows`.
+/// Whether the message may carry one at all is the commit rule's to say, see
+/// [`CommitRule::allows_resync`]: DuckCount's refuses one the server stored
+/// with departed members, which no resync removes.
 ///
 /// Each user holds one leaf, so the leaf removed is the committer's own and
 /// nobody else's. The one it seats goes into the leftmost leaf nobody holds,
 /// which can be another than the one it removes: whoever reads the members
 /// goes by their user UUIDs, never by where they sit.
 fn allows_rejoin(
-    policy: &CommitPolicy,
     committer: &SigningIdentity,
     roster: &Roster,
     proposals: &ProposalBundle,
 ) -> Option<MemberCommitter> {
-    if !policy.departed_uuids.is_empty() || proposals.length() != 2 {
+    if proposals.length() != 2 {
         return None;
     }
 
@@ -395,10 +321,12 @@ fn allows_rejoin(
 }
 
 /// Refuses the leaf naming `user_uuid` with `signature_key`, one a Commit
-/// being received carries, if the commit policy took the Commit from a member
-/// other than the creator, see `allows`, or from any member coming back from
-/// outside the group, see `allows_rejoin`, and the leaf is not the one they
-/// had: it has to name them, and hold the signature key their leaf held.
+/// being received carries, if the commit rule took the Commit holding its
+/// committer's leaf, see [`MemberCommitVerdict::AllowedHoldingLeaf`], as
+/// DuckCount's does from a member other than the creator, or from any member
+/// coming back from outside the group, see `allows_rejoin`, and the leaf is
+/// not the one they had: it has to name them, and hold the signature key
+/// their leaf held.
 ///
 /// A resync's leaf is the one mls-rs checked `allows_rejoin` against, so it
 /// passes here by then: this keeps any other leaf the Commit might have
@@ -437,8 +365,8 @@ pub(crate) fn check_member_committer_leaf(
     })
 }
 
-/// A member whose Commit the commit policy took, as their leaf named them
-/// before it: a member other than the creator committing from within the
+/// A member whose Commit the commit rule took, as their leaf named them
+/// before it: one whose leaf the rule holds, committing from within the
 /// group, or any member coming back from outside it, see
 /// [`check_member_committer_leaf`].
 struct MemberCommitter {
@@ -447,40 +375,40 @@ struct MemberCommitter {
 }
 
 thread_local! {
-    /// The commit policy the group this thread is processing a message for
-    /// holds to, if the host named one, see [`with_commit_policy`].
-    static COMMIT_POLICY: RefCell<Option<CommitPolicy>> = const { RefCell::new(None) };
+    /// The commit rule the group this thread is processing a message for
+    /// holds to, if the host named one, see [`with_commit_rule`].
+    static COMMIT_RULE: RefCell<Option<Box<dyn CommitRule>>> = const { RefCell::new(None) };
 
-    /// The member whose Commit the policy took, but for the creator
-    /// committing from within the group, while that message is processed,
-    /// see [`check_member_committer_leaf`].
+    /// The member whose Commit the rule took holding their leaf, or from
+    /// outside the group, while that message is processed, see
+    /// [`check_member_committer_leaf`].
     static MEMBER_COMMITTER: RefCell<Option<MemberCommitter>> = const { RefCell::new(None) };
 }
 
-/// Runs `process`, which processes a message, refusing a Commit `policy`
-/// does not allow, if given, see [`DuckCountMlsRules::filter_proposals`].
+/// Runs `process`, which processes a message, refusing a Commit `rule` does
+/// not allow, if given, see [`DuckCountMlsRules::filter_proposals`].
 ///
 /// mls-rs hands its rules the group and the Commit and nothing more, and the
 /// client holds a single copy of them for every group. They run within the
 /// group's `process_incoming_message`, though, on the thread that called it,
-/// so a policy kept for that thread while `process` runs reaches that message
+/// so a rule kept for that thread while `process` runs reaches that message
 /// and no other, as does the committer it took the message from.
-pub(crate) fn with_commit_policy<T>(
-    policy: Option<CommitPolicy>,
+pub(crate) fn with_commit_rule<T>(
+    rule: Option<Box<dyn CommitRule>>,
     process: impl FnOnce() -> T,
 ) -> T {
-    /// Puts back the policy and the committer there were, however `process`
+    /// Puts back the rule and the committer there were, however `process`
     /// ends.
-    struct Restore(Option<CommitPolicy>, Option<MemberCommitter>);
+    struct Restore(Option<Box<dyn CommitRule>>, Option<MemberCommitter>);
 
     impl Drop for Restore {
         fn drop(&mut self) {
-            COMMIT_POLICY.set(self.0.take());
+            COMMIT_RULE.set(self.0.take());
             MEMBER_COMMITTER.set(self.1.take());
         }
     }
 
-    let _restore = Restore(COMMIT_POLICY.replace(policy), MEMBER_COMMITTER.take());
+    let _restore = Restore(COMMIT_RULE.replace(rule), MEMBER_COMMITTER.take());
 
     process()
 }

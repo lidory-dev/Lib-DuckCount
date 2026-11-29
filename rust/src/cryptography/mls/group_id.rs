@@ -155,4 +155,21 @@ impl GroupIdScheme {
 
         Ok(())
     }
+
+    /// Refuses the GroupInfo `extensions` a product hands the members a
+    /// Welcome adds if one is of the type the nonce travels in: set after the
+    /// nonce, it would replace it, and a joiner would read it as the nonce.
+    ///
+    /// # Errors
+    ///
+    /// * `MlsError::ProtocolFailed` - If one is.
+    pub fn check_group_info_extensions(&self, extensions: &ExtensionList) -> Result<(), MlsError> {
+        if extensions.has_extension(self.nonce_extension) {
+            return Err(MlsError::ProtocolFailed(
+                "A GroupInfo extension cannot be of the group id nonce's type.".to_string(),
+            ));
+        }
+
+        Ok(())
+    }
 }
