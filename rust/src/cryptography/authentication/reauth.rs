@@ -1,13 +1,9 @@
+#[cfg(doc)]
 use std::sync::Mutex;
 
-use opaque_ke::{ClientLogin, CredentialResponse};
-use rand::rngs::OsRng;
-use zeroize::{Zeroize, Zeroizing};
+use lidory_crypto_core::opaque::{AuthenticationError, reauth};
 
-use crate::cryptography::authentication::{
-    AuthenticationError, DUCKCOUNT_OPAQUE, DefaultCipherSuite, OpaqueProfile,
-    login_finish_parameters,
-};
+use crate::cryptography::authentication::DUCKCOUNT_OPAQUE;
 
 /// Represents a client-side OPAQUE login session.
 ///
@@ -16,13 +12,7 @@ use crate::cryptography::authentication::{
 /// is guarded by a [`Mutex`] so the object can be shared safely across threads
 /// via the UniFFI bindings.
 #[derive(uniffi::Object)]
-pub(crate) struct ReAuth {
-    /// Serialized `ClientLogin` state produced by `start` and consumed by
-    /// `finish`. Empty until `start` has been called successfully.
-    state: Mutex<Zeroizing<Vec<u8>>>,
-    /// What `finish` finishes the login under.
-    profile: &'static OpaqueProfile,
-}
+pub(crate) struct ReAuth(reauth::ReAuth);
 
 #[uniffi::export]
 impl ReAuth {
@@ -36,7 +26,7 @@ impl ReAuth {
     /// A fresh `ReAuth` ready to begin the OPAQUE login flow.
     #[uniffi::constructor]
     pub fn new() -> Self {
-        Self::with_profile(&DUCKCOUNT_OPAQUE)
+        Self(reauth::ReAuth::new(&DUCKCOUNT_OPAQUE))
     }
 
     /// Generates the credential request bytes using the provided password.
@@ -50,21 +40,7 @@ impl ReAuth {
     /// A `Result` containing containing a vector of bytes representing the serialized message if successful,
     /// or an [AuthenticationError] otherwise.
     pub(crate) fn start(&self, password: &str) -> Result<Vec<u8>, AuthenticationError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| AuthenticationError::MutexAcquisitionFailed)?;
-
-        let mut rng = OsRng;
-
-        let client_login = ClientLogin::<DefaultCipherSuite>::start(&mut rng, password.as_bytes())
-            .map_err(|_| AuthenticationError::StartingLoginFailed)?;
-
-        let mut serialized = client_login.state.serialize();
-        *state = Zeroizing::new(serialized.to_vec());
-        serialized.zeroize();
-
-        Ok(client_login.message.serialize().to_vec())
+        self.0.start(password)
     }
 
     /// Generates the final message bytes for completing the re-authentication process.
@@ -83,45 +59,6 @@ impl ReAuth {
         credential_response_bytes: &Vec<u8>,
         password: &str,
     ) -> Result<Vec<u8>, AuthenticationError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| AuthenticationError::MutexAcquisitionFailed)?;
-
-        if state.is_empty() {
-            return Err(AuthenticationError::FinishCalledBeforeStart);
-        }
-
-        let client_login = ClientLogin::<DefaultCipherSuite>::deserialize(&state)
-            .map_err(|_| AuthenticationError::ClientLoginStateDeserializationFailed)?;
-
-        state.zeroize();
-
-        let mut rng = OsRng;
-
-        let client_login_finish = client_login
-            .finish(
-                &mut rng,
-                password.as_bytes(),
-                CredentialResponse::deserialize(credential_response_bytes)
-                    .map_err(|_| AuthenticationError::CredentialResponseDeserializationFailed)?,
-                login_finish_parameters(self.profile),
-            )
-            .map_err(|error| {
-                AuthenticationError::ClientLoginFinalizationFailed(error.to_string())
-            })?;
-
-        Ok(client_login_finish.message.serialize().to_vec())
-    }
-}
-
-impl ReAuth {
-    /// Creates a new [`ReAuth`] with an empty internal state, finishing under
-    /// `profile` where [`new`](Self::new) finishes under DuckCount's.
-    pub fn with_profile(profile: &'static OpaqueProfile) -> Self {
-        Self {
-            state: Mutex::new(Zeroizing::new(Vec::new())),
-            profile,
-        }
+        self.0.finish(credential_response_bytes, password)
     }
 }

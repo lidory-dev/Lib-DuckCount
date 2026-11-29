@@ -1,16 +1,15 @@
+#[cfg(doc)]
 use std::sync::Mutex;
 
-use lidory_crypto_core::encryption::{
-    decrypt::decrypt_using_symmetric_key, encrypted_field::EncryptedField,
+use lidory_crypto_core::{
+    encryption::encrypted_field::EncryptedField,
+    opaque::{
+        AuthenticationError,
+        login::{self, LoginFinishResult},
+    },
 };
-use opaque_ke::{ClientLogin, CredentialResponse};
-use rand::rngs::OsRng;
-use zeroize::{Zeroize, Zeroizing};
 
-use crate::cryptography::authentication::{
-    AuthenticationError, DUCKCOUNT_OPAQUE, DefaultCipherSuite, OpaqueProfile,
-    login_finish_parameters, root_key_wrapping_key,
-};
+use crate::cryptography::authentication::DUCKCOUNT_OPAQUE;
 
 /// Represents a client-side OPAQUE login session.
 ///
@@ -19,23 +18,7 @@ use crate::cryptography::authentication::{
 /// is guarded by a [`Mutex`] so the object can be shared safely across threads
 /// via the UniFFI bindings.
 #[derive(uniffi::Object)]
-pub(crate) struct Login {
-    /// Serialized `ClientLogin` state produced by `start` and consumed by
-    /// `finish`. Empty until `start` has been called successfully.
-    state: Mutex<Zeroizing<Vec<u8>>>,
-    /// Export key derived from the password by `finish` and consumed by
-    /// `unseal_root_key`. Empty until `finish` has been called successfully,
-    /// and zeroized again once the root key has been unsealed.
-    export_key: Mutex<Zeroizing<Vec<u8>>>,
-    /// What `finish` finishes the login under.
-    profile: &'static OpaqueProfile,
-}
-
-#[derive(uniffi::Record)]
-pub struct LoginFinishResult {
-    /// Serialized `CredentialFinalization` message to send to the server.
-    pub message: Vec<u8>,
-}
+pub(crate) struct Login(login::Login);
 
 #[uniffi::export]
 impl Login {
@@ -49,7 +32,7 @@ impl Login {
     /// A fresh `Login` ready to begin the OPAQUE login flow.
     #[uniffi::constructor]
     pub fn new() -> Self {
-        Self::with_profile(&DUCKCOUNT_OPAQUE)
+        Self(login::Login::new(&DUCKCOUNT_OPAQUE))
     }
 
     /// Generates the credential request bytes using the provided password.
@@ -63,21 +46,7 @@ impl Login {
     /// A `Result` containing containing a vector of bytes representing the serialized message if successful,
     /// or an [AuthenticationError] otherwise.
     pub(crate) fn start(&self, password: &str) -> Result<Vec<u8>, AuthenticationError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| AuthenticationError::MutexAcquisitionFailed)?;
-
-        let mut rng = OsRng;
-
-        let client_login = ClientLogin::<DefaultCipherSuite>::start(&mut rng, password.as_bytes())
-            .map_err(|_| AuthenticationError::StartingLoginFailed)?;
-
-        let mut serialized = client_login.state.serialize();
-        *state = Zeroizing::new(serialized.to_vec());
-        serialized.zeroize();
-
-        Ok(client_login.message.serialize().to_vec())
+        self.0.start(password)
     }
 
     /// Completes the login process, producing the final message to send to the
@@ -109,44 +78,7 @@ impl Login {
         credential_response_bytes: &Vec<u8>,
         password: &str,
     ) -> Result<LoginFinishResult, AuthenticationError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| AuthenticationError::MutexAcquisitionFailed)?;
-
-        if state.is_empty() {
-            return Err(AuthenticationError::FinishCalledBeforeStart);
-        }
-
-        let client_login = ClientLogin::<DefaultCipherSuite>::deserialize(&state)
-            .map_err(|_| AuthenticationError::ClientLoginStateDeserializationFailed)?;
-
-        state.zeroize();
-
-        let mut rng = OsRng;
-
-        let client_login_finish = client_login
-            .finish(
-                &mut rng,
-                password.as_bytes(),
-                CredentialResponse::deserialize(credential_response_bytes)
-                    .map_err(|_| AuthenticationError::CredentialResponseDeserializationFailed)?,
-                login_finish_parameters(self.profile),
-            )
-            .map_err(|error| {
-                AuthenticationError::ClientLoginFinalizationFailed(error.to_string())
-            })?;
-
-        let message = client_login_finish.message.serialize().to_vec();
-
-        let mut export_key = self
-            .export_key
-            .lock()
-            .map_err(|_| AuthenticationError::MutexAcquisitionFailed)?;
-
-        *export_key = Zeroizing::new(client_login_finish.export_key.to_vec());
-
-        Ok(LoginFinishResult { message })
+        self.0.finish(credential_response_bytes, password)
     }
 
     /// Decrypts the root key that was sealed with the export key derived from
@@ -177,35 +109,6 @@ impl Login {
         &self,
         encrypted_root_key: &EncryptedField,
     ) -> Result<Vec<u8>, AuthenticationError> {
-        let mut export_key = self
-            .export_key
-            .lock()
-            .map_err(|_| AuthenticationError::MutexAcquisitionFailed)?;
-
-        let wrapping_key = root_key_wrapping_key(&export_key)
-            .ok_or(AuthenticationError::RootKeyDecryptionFailed)?;
-
-        let root_key = decrypt_using_symmetric_key(
-            &wrapping_key,
-            &encrypted_root_key.ciphertext,
-            &encrypted_root_key.nonce,
-        )
-        .map_err(|_| AuthenticationError::RootKeyDecryptionFailed)?;
-
-        export_key.zeroize();
-
-        Ok(root_key)
-    }
-}
-
-impl Login {
-    /// Creates a new [`Login`] with an empty internal state, finishing under
-    /// `profile` where [`new`](Self::new) finishes under DuckCount's.
-    pub fn with_profile(profile: &'static OpaqueProfile) -> Self {
-        Self {
-            state: Mutex::new(Zeroizing::new(Vec::new())),
-            export_key: Mutex::new(Zeroizing::new(Vec::new())),
-            profile,
-        }
+        self.0.unseal_root_key(encrypted_root_key)
     }
 }

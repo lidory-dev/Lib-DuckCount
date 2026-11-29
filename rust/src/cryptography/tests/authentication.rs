@@ -1,7 +1,22 @@
 #[cfg(test)]
 mod tests {
+    //! DuckCount's logins, through its own objects, against a server holding
+    //! the context DuckCount-API holds; and the known answers of
+    //! lidory-crypto-core's OPAQUE that DuckCount's password files and sealed
+    //! root keys depend on. The core pins those too; these copies run through
+    //! its public API, so that a core release changing either fails here
+    //! before any account stops logging in.
+
     use argon2::{Algorithm, Argon2, Params, RECOMMENDED_SALT_LEN, Version};
-    use lidory_crypto_core::encryption::encrypted_field::EncryptedField;
+    use lidory_crypto_core::{
+        encryption::encrypted_field::EncryptedField,
+        opaque::{
+            AuthenticationError, DefaultCipherSuite, OpaqueProfile,
+            password_change::{PasswordChangeFinishResult, PasswordChangeStartResult},
+            registration::{Registration, RegistrationFinishResult},
+            root_key_wrapping_key,
+        },
+    };
     use opaque_ke::{
         CipherSuite, CredentialFinalization, CredentialRequest, RegistrationRequest,
         RegistrationUpload, ServerLogin, ServerLoginParameters, ServerRegistration, ServerSetup,
@@ -11,28 +26,18 @@ mod tests {
     use rand::rngs::OsRng;
 
     use crate::cryptography::authentication::{
-        AuthenticationError, DUCKCOUNT_OPAQUE, DefaultCipherSuite, OpaqueProfile,
-        login::Login,
-        password_change::{PasswordChange, PasswordChangeFinishResult, PasswordChangeStartResult},
+        DUCKCOUNT_OPAQUE, LOGIN_CONTEXT, login::Login, password_change::PasswordChange,
         reauth::ReAuth,
-        registration::{Registration, RegistrationFinishResult},
-        root_key_wrapping_key,
     };
 
     const USERNAME: &str = "duckcountgreatestuser";
     const PASSWORD: &str = "GJJ%As6Vkdz3m$Ujj$#v";
     const OTHER_PASSWORD: &str = "Cu2ScxGK0tvMA^6MBz3@";
-    const NEW_PASSWORD: &str = "q8;Wd(Rk3%Zt_Hn7]Lb#";
 
     /// The login context as DuckCount-API holds it. Spelled out here rather than
     /// read from the lib, so that changing the lib's alone fails every login
     /// below.
     const SERVER_CONTEXT: &[u8] = b"duckcount:opaque:v1";
-
-    /// A profile other than DuckCount's, as another product's would be.
-    const OTHER_OPAQUE: OpaqueProfile = OpaqueProfile {
-        login_context: b"test:opaque:v1",
-    };
 
     /// What the server logs in under, as `opaque_login_parameters` in
     /// DuckCount-API.
@@ -98,34 +103,6 @@ mod tests {
         password_file_bytes: &[u8],
     ) -> Result<Login, AuthenticationError> {
         try_log_in_under(server_setup, password, password_file_bytes, SERVER_CONTEXT)
-    }
-
-    /// The credential response of a server holding `context` to
-    /// `credential_request_bytes`, against the password file
-    /// `password_file_bytes`.
-    fn credential_response_under(
-        server_setup: &ServerSetup<DefaultCipherSuite>,
-        password_file_bytes: &[u8],
-        credential_request_bytes: &[u8],
-        context: &[u8],
-    ) -> Vec<u8> {
-        ServerLogin::start(
-            &mut OsRng,
-            server_setup,
-            Some(
-                ServerRegistration::<DefaultCipherSuite>::deserialize(password_file_bytes).unwrap(),
-            ),
-            CredentialRequest::deserialize(credential_request_bytes).unwrap(),
-            USERNAME.as_bytes(),
-            ServerLoginParameters {
-                context: Some(context),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .message
-        .serialize()
-        .to_vec()
     }
 
     /// [try_log_in], against a server holding `context`.
@@ -283,7 +260,7 @@ mod tests {
     /// This is what catches the export key being the wrong width for the AEAD
     /// helpers: [DefaultCipherSuite] hashes with SHA-512, so the export key is
     /// 64 bytes while AES-256-GCM takes 32, and without
-    /// [root_key_wrapping_key](crate::cryptography::authentication::root_key_wrapping_key)
+    /// [root_key_wrapping_key](lidory_crypto_core::opaque::root_key_wrapping_key)
     /// registration fails outright.
     #[test]
     fn test_root_key_survives_a_registration_and_login_round_trip() {
@@ -315,94 +292,6 @@ mod tests {
         );
 
         assert!(root_key_wrapping_key(&export_key[..31]).is_none());
-    }
-
-    /// The export key is zeroized once it has unsealed a root key, so a second
-    /// attempt on the same session fails rather than succeeding again.
-    ///
-    /// It must fail as [AuthenticationError::RootKeyDecryptionFailed]: zeroizing
-    /// a `Vec` clears it as well as blanking it, so a spent export key is
-    /// *empty*, and slicing 32 bytes out of it would panic instead.
-    #[test]
-    fn test_a_root_key_cannot_be_unsealed_twice() {
-        let server_setup = ServerSetup::<DefaultCipherSuite>::new(&mut OsRng);
-
-        let (registration_result, password_file) = register(&server_setup, PASSWORD);
-
-        let login = log_in(&server_setup, PASSWORD, &password_file);
-
-        let sealed_root_key = EncryptedField::from_parts(
-            &registration_result.encrypted_root_key.ciphertext,
-            &registration_result.encrypted_root_key.nonce,
-        );
-
-        login.unseal_root_key(&sealed_root_key).unwrap();
-
-        assert!(matches!(
-            login.unseal_root_key(&sealed_root_key),
-            Err(AuthenticationError::RootKeyDecryptionFailed)
-        ));
-    }
-
-    /// A root key is bound to the password it was sealed under, a session
-    /// established with a different password cannot open it.
-    ///
-    /// This is the property that keeps the server blind. It holds the sealed
-    /// blob and never the key to it, so a login it did not authenticate reveals
-    /// nothing.
-    #[test]
-    fn test_a_root_key_cannot_be_unsealed_by_another_password() {
-        let server_setup = ServerSetup::<DefaultCipherSuite>::new(&mut OsRng);
-
-        let (registration_result, _) = register(&server_setup, PASSWORD);
-        let (_, other_password_file) = register(&server_setup, OTHER_PASSWORD);
-
-        let login = log_in(&server_setup, OTHER_PASSWORD, &other_password_file);
-
-        let sealed_root_key = EncryptedField::from_parts(
-            &registration_result.encrypted_root_key.ciphertext,
-            &registration_result.encrypted_root_key.nonce,
-        );
-
-        assert!(matches!(
-            login.unseal_root_key(&sealed_root_key),
-            Err(AuthenticationError::RootKeyDecryptionFailed)
-        ));
-    }
-
-    /// Unsealing before [Login::finish] has run fails instead of panicking:
-    /// there is no export key yet, so the empty buffer takes the same path as a
-    /// spent one.
-    #[test]
-    fn test_unsealing_before_finishing_the_login_fails() {
-        let server_setup = ServerSetup::<DefaultCipherSuite>::new(&mut OsRng);
-
-        let (registration_result, _) = register(&server_setup, PASSWORD);
-
-        let sealed_root_key = EncryptedField::from_parts(
-            &registration_result.encrypted_root_key.ciphertext,
-            &registration_result.encrypted_root_key.nonce,
-        );
-
-        assert!(matches!(
-            Login::new().unseal_root_key(&sealed_root_key),
-            Err(AuthenticationError::RootKeyDecryptionFailed)
-        ));
-    }
-
-    /// The credential response is the server's to write, so one that is not
-    /// one is refused rather than trusted to parse.
-    #[test]
-    fn test_a_reauth_refuses_a_malformed_credential_response() {
-        for response in [vec![], vec![0; 319], vec![0; 320], b"{}".to_vec()] {
-            let reauth = ReAuth::new();
-            reauth.start(PASSWORD).unwrap();
-
-            assert!(matches!(
-                reauth.finish(&response, PASSWORD),
-                Err(AuthenticationError::CredentialResponseDeserializationFailed)
-            ));
-        }
     }
 
     /// A server on another configuration holds another context, or none, and
@@ -468,76 +357,8 @@ mod tests {
                 login_context: SERVER_CONTEXT,
             }
         );
-    }
 
-    /// A login, a re-authentication and a password change made under another
-    /// profile finish under its context and no other: against a server holding
-    /// it, and not against one holding DuckCount's.
-    #[test]
-    fn test_every_login_finishes_under_the_context_of_its_profile() {
-        let server_setup = ServerSetup::<DefaultCipherSuite>::new(&mut OsRng);
-
-        let (_, password_file) = register(&server_setup, PASSWORD);
-
-        let finishes_as_expected =
-            |result: Result<(), AuthenticationError>, finishes: bool| match result {
-                Ok(()) => finishes,
-                Err(AuthenticationError::ClientLoginFinalizationFailed(_)) => !finishes,
-                Err(_) => false,
-            };
-
-        for (context, finishes) in [(OTHER_OPAQUE.login_context, true), (SERVER_CONTEXT, false)] {
-            let login = Login::with_profile(&OTHER_OPAQUE);
-            let request = login.start(PASSWORD).unwrap();
-            let response =
-                credential_response_under(&server_setup, &password_file, &request, context);
-
-            assert!(finishes_as_expected(
-                login.finish(&response, PASSWORD).map(|_| ()),
-                finishes
-            ));
-
-            let reauth = ReAuth::with_profile(&OTHER_OPAQUE);
-            let request = reauth.start(PASSWORD).unwrap();
-            let response =
-                credential_response_under(&server_setup, &password_file, &request, context);
-
-            assert!(finishes_as_expected(
-                reauth.finish(&response, PASSWORD).map(|_| ()),
-                finishes
-            ));
-
-            let password_change = PasswordChange::with_profile(&OTHER_OPAQUE);
-            let start_result = password_change.start(PASSWORD, NEW_PASSWORD).unwrap();
-            let credential_response = credential_response_under(
-                &server_setup,
-                &password_file,
-                &start_result.credential_request,
-                context,
-            );
-            let registration_response = ServerRegistration::<DefaultCipherSuite>::start(
-                &server_setup,
-                RegistrationRequest::deserialize(&start_result.registration_request).unwrap(),
-                USERNAME.as_bytes(),
-            )
-            .unwrap()
-            .message
-            .serialize()
-            .to_vec();
-
-            assert!(finishes_as_expected(
-                password_change
-                    .finish(
-                        credential_response,
-                        registration_response,
-                        PASSWORD,
-                        NEW_PASSWORD,
-                        vec![0; 32],
-                    )
-                    .map(|_| ()),
-                finishes
-            ));
-        }
+        assert_eq!(LOGIN_CONTEXT, b"duckcount:opaque:v1");
     }
 
     /// The point of a password change: the user keeps the root key they have,
@@ -568,242 +389,5 @@ mod tests {
         let root_key = login.unseal_root_key(&sealed_root_key).unwrap();
 
         assert_eq!(root_key, registration_result.root_key);
-    }
-
-    /// The new password file is a registration of the new password only, so
-    /// the old one is turned down by it, on the client, as any wrong password.
-    #[test]
-    fn test_the_old_password_no_longer_logs_in_after_a_change() {
-        let server_setup = ServerSetup::<DefaultCipherSuite>::new(&mut OsRng);
-
-        let (registration_result, password_file) = register(&server_setup, PASSWORD);
-
-        let (_, new_password_file) = change_password(
-            &server_setup,
-            &password_file,
-            PASSWORD,
-            OTHER_PASSWORD,
-            &registration_result.root_key,
-        );
-
-        assert!(matches!(
-            try_log_in(&server_setup, PASSWORD, &new_password_file),
-            Err(AuthenticationError::ClientLoginFinalizationFailed(_))
-        ));
-    }
-
-    /// A wrong current password fails the login half on the client, as a
-    /// [Login] does, so the caller can tell it apart: the result is an error,
-    /// with no credential finalization, registration upload or sealed root key
-    /// to send, and the password file stays what it was.
-    ///
-    /// The attempt is spent all the same, both states having been consumed: the
-    /// credential request was blinded from the wrong password, so a retry has
-    /// to start over.
-    #[test]
-    fn test_a_password_change_refuses_a_wrong_current_password() {
-        let server_setup = ServerSetup::<DefaultCipherSuite>::new(&mut OsRng);
-
-        let (registration_result, password_file) = register(&server_setup, PASSWORD);
-
-        let password_change = PasswordChange::new();
-
-        let start_result = password_change.start(OTHER_PASSWORD, NEW_PASSWORD).unwrap();
-
-        let (_, credential_response, registration_response) =
-            answer_password_change(&server_setup, &password_file, &start_result);
-
-        assert!(matches!(
-            password_change.finish(
-                credential_response.clone(),
-                registration_response.clone(),
-                OTHER_PASSWORD,
-                NEW_PASSWORD,
-                registration_result.root_key.clone(),
-            ),
-            Err(AuthenticationError::ClientLoginFinalizationFailed(_))
-        ));
-
-        assert!(matches!(
-            password_change.finish(
-                credential_response,
-                registration_response,
-                OTHER_PASSWORD,
-                NEW_PASSWORD,
-                registration_result.root_key,
-            ),
-            Err(AuthenticationError::FinishCalledBeforeStart)
-        ));
-    }
-
-    /// Finishing before [PasswordChange::start] has run fails instead of
-    /// panicking: there is no state to finish either handshake from.
-    #[test]
-    fn test_finishing_a_password_change_before_starting_it_fails() {
-        assert!(matches!(
-            PasswordChange::new().finish(vec![], vec![], PASSWORD, OTHER_PASSWORD, vec![0; 32]),
-            Err(AuthenticationError::FinishCalledBeforeStart)
-        ));
-    }
-
-    /// Both states are consumed by the first finish, so a session yields one
-    /// pair of messages and one seal at most.
-    #[test]
-    fn test_a_password_change_cannot_be_finished_twice() {
-        let server_setup = ServerSetup::<DefaultCipherSuite>::new(&mut OsRng);
-
-        let (registration_result, password_file) = register(&server_setup, PASSWORD);
-
-        let password_change = PasswordChange::new();
-
-        let start_result = password_change.start(PASSWORD, OTHER_PASSWORD).unwrap();
-
-        let (_, credential_response, registration_response) =
-            answer_password_change(&server_setup, &password_file, &start_result);
-
-        password_change
-            .finish(
-                credential_response.clone(),
-                registration_response.clone(),
-                PASSWORD,
-                OTHER_PASSWORD,
-                registration_result.root_key.clone(),
-            )
-            .unwrap();
-
-        assert!(matches!(
-            password_change.finish(
-                credential_response,
-                registration_response,
-                PASSWORD,
-                OTHER_PASSWORD,
-                registration_result.root_key,
-            ),
-            Err(AuthenticationError::FinishCalledBeforeStart)
-        ));
-    }
-
-    /// Even a change to the very same password leaves the old seal unopenable:
-    /// the export key is derived from the password file's envelope, and a
-    /// registration seals a new one every time. Only the seal the change made
-    /// opens against the new password file.
-    ///
-    /// This is why the server writes the new seal in the same transaction as
-    /// the new password file, rather than leaving the client to send it after:
-    /// once the file is in, nothing opens the old seal again.
-    #[test]
-    fn test_a_change_to_the_same_password_still_replaces_the_seal() {
-        let server_setup = ServerSetup::<DefaultCipherSuite>::new(&mut OsRng);
-
-        let (registration_result, password_file) = register(&server_setup, PASSWORD);
-
-        let (change_result, new_password_file) = change_password(
-            &server_setup,
-            &password_file,
-            PASSWORD,
-            PASSWORD,
-            &registration_result.root_key,
-        );
-
-        let login = log_in(&server_setup, PASSWORD, &new_password_file);
-
-        let old_seal = EncryptedField::from_parts(
-            &registration_result.encrypted_root_key.ciphertext,
-            &registration_result.encrypted_root_key.nonce,
-        );
-
-        assert!(matches!(
-            login.unseal_root_key(&old_seal),
-            Err(AuthenticationError::RootKeyDecryptionFailed)
-        ));
-
-        let new_seal = EncryptedField::from_parts(
-            &change_result.encrypted_root_key.ciphertext,
-            &change_result.encrypted_root_key.nonce,
-        );
-
-        assert_eq!(
-            login.unseal_root_key(&new_seal).unwrap(),
-            registration_result.root_key
-        );
-    }
-
-    /// The new seal is under the new password only: a session the old
-    /// password opened against the old password file, the export key a device
-    /// held before the change, cannot open it.
-    #[test]
-    fn test_the_old_password_cannot_open_the_new_seal() {
-        let server_setup = ServerSetup::<DefaultCipherSuite>::new(&mut OsRng);
-
-        let (registration_result, password_file) = register(&server_setup, PASSWORD);
-
-        let old_login = log_in(&server_setup, PASSWORD, &password_file);
-
-        let (change_result, _) = change_password(
-            &server_setup,
-            &password_file,
-            PASSWORD,
-            OTHER_PASSWORD,
-            &registration_result.root_key,
-        );
-
-        let new_seal = EncryptedField::from_parts(
-            &change_result.encrypted_root_key.ciphertext,
-            &change_result.encrypted_root_key.nonce,
-        );
-
-        assert!(matches!(
-            old_login.unseal_root_key(&new_seal),
-            Err(AuthenticationError::RootKeyDecryptionFailed)
-        ));
-    }
-
-    /// Both responses are the server's to write, so one that is not one is
-    /// refused rather than trusted to parse, whichever of the two it is.
-    #[test]
-    fn test_a_password_change_refuses_malformed_server_responses() {
-        let server_setup = ServerSetup::<DefaultCipherSuite>::new(&mut OsRng);
-
-        let (registration_result, password_file) = register(&server_setup, PASSWORD);
-
-        for response in [vec![], vec![0; 319], vec![0; 320], b"{}".to_vec()] {
-            let password_change = PasswordChange::new();
-
-            let start_result = password_change.start(PASSWORD, OTHER_PASSWORD).unwrap();
-
-            let (_, _, registration_response) =
-                answer_password_change(&server_setup, &password_file, &start_result);
-
-            assert!(matches!(
-                password_change.finish(
-                    response,
-                    registration_response,
-                    PASSWORD,
-                    OTHER_PASSWORD,
-                    registration_result.root_key.clone(),
-                ),
-                Err(AuthenticationError::CredentialResponseDeserializationFailed)
-            ));
-        }
-
-        for response in [vec![], vec![0; 63], vec![0; 64], b"{}".to_vec()] {
-            let password_change = PasswordChange::new();
-
-            let start_result = password_change.start(PASSWORD, OTHER_PASSWORD).unwrap();
-
-            let (_, credential_response, _) =
-                answer_password_change(&server_setup, &password_file, &start_result);
-
-            assert!(matches!(
-                password_change.finish(
-                    credential_response,
-                    response,
-                    PASSWORD,
-                    OTHER_PASSWORD,
-                    registration_result.root_key.clone(),
-                ),
-                Err(AuthenticationError::RegistrationResponseDeserializationFailed)
-            ));
-        }
     }
 }
