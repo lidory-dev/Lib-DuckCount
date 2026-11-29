@@ -8,13 +8,10 @@
 
 use std::sync::Arc;
 
+use lidory_crypto_core::signatures::{error::MlsError, suite::generate_signature_key_pair};
 use mls_rs_core::crypto::{SignaturePublicKey, SignatureSecretKey};
 
-use crate::cryptography::mls::{
-    MlsError,
-    storage::{MlsNamespace, MlsStore, sealed_record::SealingKey},
-};
-use crate::cryptography::signatures::suite::generate_signature_key_pair;
+use crate::cryptography::mls::storage::{MlsNamespace, MlsStore, sealed_record::SealingKey};
 
 /// A signature key pair as held in storage.
 pub struct SignatureKeyPair {

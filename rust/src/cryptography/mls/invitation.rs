@@ -10,15 +10,16 @@
 //! The Welcome can also carry a payload of the host's to the members it adds,
 //! see [`WELCOME_PAYLOAD_EXTENSION`].
 
+use lidory_crypto_core::signatures::error::MlsError;
+use lidory_crypto_core::signatures::suite::{CIPHER_SUITE, cipher_suite_provider};
 use mls_rs::extension::ExtensionType;
 use mls_rs::time::MlsTime;
 use mls_rs::{Extension, ExtensionList, MlsMessage};
 
 use crate::cryptography::mls::{
-    MlsError, identity::credential::user_uuid_from, storage::identity_pin::IdentityPinStore,
+    identity::credential::user_uuid_from, storage::identity_pin::IdentityPinStore,
     types::InviteeKeyPackage,
 };
-use crate::cryptography::signatures::suite::{CIPHER_SUITE, cipher_suite_provider};
 
 /// The GroupInfo extension a Welcome carries the host's payload in, see
 /// [`MlsClient::create_group`].

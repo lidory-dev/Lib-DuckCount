@@ -77,6 +77,7 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+use lidory_crypto_core::signatures::{error::MlsError, fingerprint::fingerprint};
 use mls_rs::group::proposal::Proposal;
 use mls_rs::group::{
     ApplicationMessageDescription, CommitEffect, ContentType, ReceivedMessage, Sender,
@@ -87,7 +88,7 @@ use mls_rs_core::crypto::SignaturePublicKey;
 #[cfg(doc)]
 use crate::cryptography::mls::MAX_GROUP_MEMBERS;
 use crate::cryptography::mls::{
-    MlsError, MlsProfile,
+    MlsProfile,
     commit_rule::CommitRule,
     config::{DuckCountMlsConfig, with_commit_rule},
     identity::credential::user_uuid_from,
@@ -101,7 +102,6 @@ use crate::cryptography::mls::{
         ProcessedMessage,
     },
 };
-use crate::cryptography::signatures::fingerprint::fingerprint;
 
 /// A group this user belongs to.
 ///

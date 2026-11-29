@@ -9,6 +9,12 @@ mod tests {
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
     use argon2::{Algorithm, Argon2, Params, Version};
     use lidory_crypto_core::hashing::group_id;
+    use lidory_crypto_core::signatures::error::MlsError;
+    use lidory_crypto_core::signatures::fingerprint::{fingerprint, safety_number};
+    use lidory_crypto_core::signatures::sign_content::{self, labelled, verify_labelled};
+    use lidory_crypto_core::signatures::suite::{
+        CIPHER_SUITE, crypto_provider, generate_signature_key_pair,
+    };
     use mls_rs::client_builder::{MlsConfig, PaddingMode};
     use mls_rs::extension::built_in::RatchetTreeExt;
     use mls_rs::extension::recommended::LastResortKeyPackageExt;
@@ -64,11 +70,8 @@ mod tests {
         CommitPolicy, GroupRejoin, InviteeKeyPackage, ProcessedMessage, VouchedMember,
     };
     use crate::cryptography::mls::{
-        CIPHER_SUITE, DUCKCOUNT_MLS, MAX_GROUP_MEMBERS, MlsError, MlsProfile, max_group_members,
+        DUCKCOUNT_MLS, MAX_GROUP_MEMBERS, MlsProfile, max_group_members,
     };
-    use crate::cryptography::signatures::fingerprint::{fingerprint, safety_number};
-    use crate::cryptography::signatures::sign_content::{self, labelled, verify_labelled};
-    use crate::cryptography::signatures::suite::{crypto_provider, generate_signature_key_pair};
     use crate::cryptography::tests::{from_hex, to_hex};
 
     const SECRET: &[u8] = b"&eHml-C_AFyWdylXLd50";
@@ -6809,6 +6812,13 @@ mod tests {
             error,
             MlsError::UnusableKeyPackages(ref named) if *named == [user_uuid]
         ));
+    }
+
+    /// Every group and key package a client stores is of the core's one
+    /// suite, so a core speaking another would leave them all unusable.
+    #[test]
+    fn test_the_cipher_suite_is_x_wing() {
+        assert_eq!(u16::from(CIPHER_SUITE), 65100);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use lidory_crypto_core::signatures::{error::MlsError, fingerprint::safety_number, sign_content};
 use mls_rs::extension::ExtensionType;
 use mls_rs::extension::built_in::RatchetTreeExt;
 use mls_rs::identity::SigningIdentity;
@@ -11,7 +12,7 @@ use mls_rs_codec::MlsEncode;
 use mls_rs_core::crypto::{SignaturePublicKey, SignatureSecretKey};
 
 use crate::cryptography::mls::{
-    DUCKCOUNT_MLS, MlsError, MlsProfile,
+    DUCKCOUNT_MLS, MlsProfile,
     config::{DuckCountMlsConfig, build_client},
     group::{MlsGroup, expected_peers, peers, pin_peers, store},
     group_expense::{self, GroupExpenseDeletion, GroupExpenseVersion},
@@ -38,7 +39,6 @@ use crate::cryptography::mls::{
 };
 #[cfg(doc)]
 use crate::cryptography::mls::{MAX_GROUP_MEMBERS, group_id};
-use crate::cryptography::signatures::{fingerprint::safety_number, sign_content};
 
 /// The highest epoch a Welcome, or a GroupInfo a rejoin is built from, may
 /// put a joined group at.

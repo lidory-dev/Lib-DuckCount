@@ -3,8 +3,9 @@
 
 use std::collections::HashSet;
 
+use lidory_crypto_core::signatures::error::MlsError;
+
 use crate::cryptography::mls::{
-    MlsError,
     commit_rule::{CommitRule, Member, MemberCommitVerdict, ProposalBundle, Roster},
     identity::credential::user_uuid_from,
     types::CommitPolicy,

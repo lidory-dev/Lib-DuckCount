@@ -47,13 +47,14 @@
 //! every leaf in the tree names a member the creator added, and holds the key
 //! the creator seated them with.
 
+use lidory_crypto_core::signatures::error::MlsError;
 use mls_rs::ExtensionList;
 use mls_rs::identity::{CredentialType, SigningIdentity};
 use mls_rs::time::MlsTime;
 use mls_rs_core::identity::{IdentityProvider, MemberValidationContext};
 
 use crate::cryptography::mls::{
-    MlsError, config::check_member_committer_leaf, identity::credential::user_uuid_from,
+    config::check_member_committer_leaf, identity::credential::user_uuid_from,
     storage::identity_pin::IdentityPinStore,
 };
 

@@ -45,7 +45,8 @@ pub mod types;
 
 use std::time::Duration;
 
-pub use crate::cryptography::signatures::{error::MlsError, suite::CIPHER_SUITE};
+#[cfg(doc)]
+use lidory_crypto_core::signatures::suite::CIPHER_SUITE;
 
 use crate::cryptography::mls::{
     config::{KEY_PACKAGE_LIFETIME, KEY_PACKAGE_RETENTION_AFTER_EXPIRY},
@@ -90,7 +91,7 @@ pub struct MlsProfile {
     /// How the id of a group is derived, see [`group_id`].
     pub group_ids: GroupIdScheme,
     /// Domain separator of a fingerprint, see
-    /// [`fingerprint`](crate::cryptography::signatures::fingerprint::fingerprint).
+    /// [`fingerprint`](lidory_crypto_core::signatures::fingerprint::fingerprint).
     pub fingerprint_domain: &'static [u8],
     /// The most members a group may hold, and how much a group of them may
     /// store.
@@ -121,27 +122,3 @@ pub const DUCKCOUNT_MLS: MlsProfile = MlsProfile {
     key_package_retention_after_expiry: KEY_PACKAGE_RETENTION_AFTER_EXPIRY,
     max_one_time_key_packages_per_publication: MAX_ONE_TIME_KEY_PACKAGES_PER_PUBLICATION,
 };
-
-impl From<mls_rs::error::MlsError> for MlsError {
-    fn from(error: mls_rs::error::MlsError) -> Self {
-        // Our identity provider, storage adapters and rules fail with our own
-        // errors, which mls-rs wraps before they reach the caller. Unwrap them
-        // so the host still sees the actionable variant, a pin mismatch, a
-        // storage failure worth retrying or a change it does not allow, rather
-        // than an opaque protocol failure.
-        if let mls_rs::error::MlsError::IdentityProviderError(any_error)
-        | mls_rs::error::MlsError::GroupStorageError(any_error)
-        | mls_rs::error::MlsError::KeyPackageRepoError(any_error)
-        | mls_rs::error::MlsError::MlsRulesError(any_error) = &error
-            && let Some(ours) = any_error.inner_dyn_error().downcast_ref::<MlsError>()
-        {
-            return ours.clone();
-        }
-
-        if matches!(error, mls_rs::error::MlsError::GroupNotFound) {
-            return MlsError::GroupNotFound;
-        }
-
-        MlsError::ProtocolFailed(error.to_string())
-    }
-}

@@ -1,15 +1,15 @@
 #[cfg(test)]
 mod tests {
+    use lidory_crypto_core::signatures::error::MlsError;
+    use lidory_crypto_core::signatures::sign_content::{self, labelled, sign_labelled};
+    use lidory_crypto_core::signatures::suite::generate_signature_key_pair;
     use mls_rs_core::crypto::{SignaturePublicKey, SignatureSecretKey};
     use uuid::Uuid;
 
-    use crate::cryptography::mls::MlsError;
     use crate::cryptography::mls::group_information::{
         self, GroupInformation, verify_group_information,
     };
     use crate::cryptography::mls::one_time_expense;
-    use crate::cryptography::signatures::sign_content::{self, labelled, sign_labelled};
-    use crate::cryptography::signatures::suite::generate_signature_key_pair;
     use crate::cryptography::tests::to_hex;
 
     /// The owner the known answers below are signed as.

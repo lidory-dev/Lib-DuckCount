@@ -6,11 +6,13 @@ mod tests {
     use lidory_crypto_core::encryption::encrypt::encrypt_using_symmetric_key_with_associated_data;
     use lidory_crypto_core::encryption::encrypted_field::EncryptedField;
     use lidory_crypto_core::encryption::keys::generate_symmetric_encryption_key;
+    use lidory_crypto_core::signatures::error::MlsError;
+    use lidory_crypto_core::signatures::sign_content::{self, labelled, sign_labelled};
+    use lidory_crypto_core::signatures::suite::generate_signature_key_pair;
     use mls_rs_core::crypto::{SignaturePublicKey, SignatureSecretKey};
     use serde_json::{Value, json};
     use uuid::Uuid;
 
-    use crate::cryptography::mls::MlsError;
     use crate::cryptography::mls::group_expense::{
         self, GroupExpenseBeneficiary, GroupExpenseDeletion, GroupExpenseVersion, in_signed_order,
         verify_group_expense, verify_group_expense_deletion,
@@ -19,8 +21,6 @@ mod tests {
     use crate::cryptography::mls::one_time_expense::{
         self, OneTimeExpenseManifest, OneTimeExpenseSettledMark, SealedValue,
     };
-    use crate::cryptography::signatures::sign_content::{self, labelled, sign_labelled};
-    use crate::cryptography::signatures::suite::generate_signature_key_pair;
     use crate::cryptography::tests::to_hex;
 
     /// The author the known answers below are signed as.

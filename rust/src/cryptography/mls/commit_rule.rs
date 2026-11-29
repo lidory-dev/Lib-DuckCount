@@ -5,7 +5,7 @@
 pub use mls_rs::group::{Member, Roster};
 pub use mls_rs::mls_rules::ProposalBundle;
 
-use crate::cryptography::mls::MlsError;
+use lidory_crypto_core::signatures::error::MlsError;
 
 /// What a [`CommitRule`] makes of a Commit a member sends from within the
 /// group.

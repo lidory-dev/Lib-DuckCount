@@ -1,9 +1,8 @@
 //! The MLS credential asserting a DuckCount user UUID.
 
+use lidory_crypto_core::signatures::error::MlsError;
 use mls_rs::identity::{Credential, basic::BasicCredential};
 use uuid::Uuid;
-
-use crate::cryptography::mls::MlsError;
 
 /// Builds the MLS credential asserting `user_uuid`.
 ///

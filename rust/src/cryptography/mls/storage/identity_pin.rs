@@ -13,10 +13,9 @@
 
 use std::sync::Arc;
 
-use crate::cryptography::mls::{
-    MlsError,
-    storage::{MlsNamespace, MlsStore, sealed_record::SealingKey},
-};
+use lidory_crypto_core::signatures::error::MlsError;
+
+use crate::cryptography::mls::storage::{MlsNamespace, MlsStore, sealed_record::SealingKey};
 
 /// The signature keys pinned to user UUIDs on first contact.
 ///

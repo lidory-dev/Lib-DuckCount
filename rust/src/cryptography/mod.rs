@@ -4,7 +4,6 @@ pub mod group_uuid;
 pub mod mls;
 pub mod one_time_expense_id;
 pub mod profile;
-pub mod signatures;
 pub mod username;
 
 mod tests;

@@ -20,14 +20,12 @@ use lidory_crypto_core::encryption::{
     encrypt::encrypt_using_symmetric_key_with_associated_data,
     keys::{KeyUsage, derive_key},
 };
+use lidory_crypto_core::signatures::error::MlsError;
 use rand::rngs::OsRng;
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
-use crate::cryptography::mls::{
-    MlsError,
-    storage::{MlsNamespace, MlsStore},
-};
+use crate::cryptography::mls::storage::{MlsNamespace, MlsStore};
 
 /// Nonce length of AES-256-GCM, in bytes.
 const NONCE_LENGTH: usize = 12;

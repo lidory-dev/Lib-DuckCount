@@ -3,13 +3,11 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
+use lidory_crypto_core::signatures::error::MlsError;
 use mls_rs_core::group::{EpochRecord, GroupState, GroupStateStorage};
 use zeroize::Zeroizing;
 
-use crate::cryptography::mls::{
-    MlsError,
-    storage::{MlsNamespace, MlsStore, sealed_record::SealingKey},
-};
+use crate::cryptography::mls::storage::{MlsNamespace, MlsStore, sealed_record::SealingKey};
 
 /// How many prior epochs of a group are kept.
 ///

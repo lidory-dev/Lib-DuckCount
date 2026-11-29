@@ -2,14 +2,12 @@
 
 use std::sync::Arc;
 
+use lidory_crypto_core::signatures::error::MlsError;
 use mls_rs_codec::{MlsDecode, MlsEncode};
 use mls_rs_core::key_package::{KeyPackageData, KeyPackageStorage};
 use zeroize::Zeroizing;
 
-use crate::cryptography::mls::{
-    MlsError,
-    storage::{MlsNamespace, MlsStore, sealed_record::SealingKey},
-};
+use crate::cryptography::mls::storage::{MlsNamespace, MlsStore, sealed_record::SealingKey};
 
 /// Key package storage that seals every record before the host sees it.
 ///

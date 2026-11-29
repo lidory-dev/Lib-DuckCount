@@ -38,12 +38,11 @@
 //! decide, see [`MlsClient::join_group`](crate::cryptography::mls::client::MlsClient::join_group).
 
 use lidory_crypto_core::hashing::group_id::{nonce_group_id, server_group_id};
+use lidory_crypto_core::signatures::error::MlsError;
 use mls_rs::extension::ExtensionType;
 use mls_rs::{Extension, ExtensionList};
 use rand::RngCore;
 use rand::rngs::OsRng;
-
-use crate::cryptography::mls::MlsError;
 
 /// Domain separator of the id of a group the DuckCount API holds.
 ///

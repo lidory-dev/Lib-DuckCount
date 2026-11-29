@@ -1,10 +1,11 @@
 //! Generation of one-time and last-resort key packages.
 
+use lidory_crypto_core::signatures::error::MlsError;
 use mls_rs::extension::MlsExtension;
 use mls_rs::extension::recommended::LastResortKeyPackageExt;
 use mls_rs::{Client, ExtensionList};
 
-use crate::cryptography::mls::{MlsError, config::DuckCountMlsConfig, types::KeyPackageBundle};
+use crate::cryptography::mls::{config::DuckCountMlsConfig, types::KeyPackageBundle};
 
 /// Largest batch of one-time key packages the DuckCount API accepts in a single
 /// publication. Larger requests are rejected outright, so the batch is clamped

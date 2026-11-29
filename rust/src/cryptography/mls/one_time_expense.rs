@@ -29,10 +29,10 @@
 //! a label of its own, so that a version's signature cannot be passed off as a
 //! mark's or the other way round.
 
+use lidory_crypto_core::signatures::{error::MlsError, sign_content};
 use mls_rs_codec::{MlsEncode, MlsSize};
 
-use crate::cryptography::mls::{MlsError, client::MlsClient};
-use crate::cryptography::signatures::sign_content;
+use crate::cryptography::mls::client::MlsClient;
 
 /// The `SignContent` label of a one-time expense signature.
 pub(crate) const LABEL: &[u8] = b"DuckCount 1.0 OneTimeExpense";

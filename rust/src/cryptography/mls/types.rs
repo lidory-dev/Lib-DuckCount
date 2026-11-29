@@ -152,7 +152,7 @@ pub struct MemberInfo {
     pub user_uuid: String,
     /// Fingerprint of the member's identity as this group holds it: their
     /// half of every safety number they are part of, see
-    /// [`safety_number`](crate::cryptography::mls::identity::fingerprint::safety_number).
+    /// [`safety_number`](lidory_crypto_core::signatures::fingerprint::safety_number).
     pub fingerprint: String,
     /// The member's MLS signature public key, as their leaf in this group
     /// holds it.
