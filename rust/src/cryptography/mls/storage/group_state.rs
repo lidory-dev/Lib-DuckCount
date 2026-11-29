@@ -7,7 +7,7 @@ use mls_rs_core::group::{EpochRecord, GroupState, GroupStateStorage};
 use zeroize::Zeroizing;
 
 use crate::cryptography::mls::{
-    MAX_GROUP_MEMBERS, MlsError,
+    MlsError,
     storage::{MlsNamespace, MlsStore, sealed_record::SealingKey},
 };
 
@@ -21,7 +21,7 @@ const MAX_EPOCH_RETENTION: usize = 3;
 
 /// The most a group of two may store as it builds a Commit, in bytes before
 /// sealing: its state, and the record of each epoch it retains. Anything else
-/// it stores is held to less, see [`max_group_state_len_at_rest`].
+/// it stores is held to less, see [`GroupStateLimits::max_len_at_rest`].
 ///
 /// A group's state grows with the message keys mls-rs keeps for the
 /// generations a sender skipped, so that a message overtaken by a later one
@@ -37,11 +37,11 @@ const MAX_EPOCH_RETENTION: usize = 3;
 /// message moves nothing forward, so is every later one from the same sender:
 /// the group is of no more use for reading them.
 ///
-/// A larger group may store more, see [`max_group_state_len`].
+/// A larger group may store more, see [`GroupStateLimits::max_len`].
 pub(crate) const MAX_GROUP_STATE_LEN: usize = 512 * 1024;
 
 /// How much more than [`MAX_GROUP_STATE_LEN`] a group may store for each member
-/// past two, see [`max_group_state_len`].
+/// past two, see [`GroupStateLimits::max_len`].
 ///
 /// A group's state grows with its members too: each member keeps the whole
 /// ratchet tree, some 3 KB a member where only the creator commits, as in a
@@ -55,7 +55,7 @@ pub(crate) const MAX_GROUP_STATE_LEN: usize = 512 * 1024;
 pub(crate) const MAX_GROUP_STATE_LEN_PER_MEMBER: usize = 12 * 1024;
 
 /// How much of what a group may store is kept for the Commit it builds, for
-/// each member and one more, see [`max_group_state_len_at_rest`].
+/// each member and one more, see [`GroupStateLimits::max_len_at_rest`].
 ///
 /// A group holding a pending Commit stores the group the Commit makes beside
 /// the one it is: some 8.2 KB a member where every member has committed once,
@@ -66,88 +66,106 @@ pub(crate) const MAX_GROUP_STATE_LEN_PER_MEMBER: usize = 12 * 1024;
 /// Commit adding them may store more.
 pub(crate) const COMMIT_ROOM_PER_MEMBER: usize = 9 * 1024;
 
-/// The most a group of `member_count` members may store as it builds a
-/// Commit: [`MAX_GROUP_STATE_LEN`], and [`MAX_GROUP_STATE_LEN_PER_MEMBER`] more
-/// for each member past two, up to [`MAX_GROUP_MEMBERS`].
-///
-/// A Commit adding members is stored as the group it makes, those it adds
-/// counted, and one removing them as the group it removes them from.
-///
-/// Members past the cap do not count: a group that somebody else committed
-/// past it, which this library never does, is held to what a group of a
-/// hundred may store. Nor do members short of two: a group left with its
-/// creator alone may store what a group of two may.
-pub(crate) const fn max_group_state_len(member_count: usize) -> usize {
-    MAX_GROUP_STATE_LEN + MAX_GROUP_STATE_LEN_PER_MEMBER * (counted(member_count) - 2)
+/// How many members a group may hold, and how much a group of them may store:
+/// [`max_len`](Self::max_len) as it builds a Commit, and
+/// [`max_len_at_rest`](Self::max_len_at_rest) otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupStateLimits {
+    /// The most members a group may hold, its creator included, and the most
+    /// that count towards what it may store. At least two.
+    pub max_members: usize,
+    /// The most a group of two may store as it builds a Commit, in bytes
+    /// before sealing.
+    pub base_len: usize,
+    /// How much more than `base_len` a group may store for each member past
+    /// two.
+    pub len_per_member: usize,
+    /// How much of what a group may store is kept for the Commit it builds,
+    /// for each member and one more.
+    pub commit_room_per_member: usize,
 }
 
-/// The most a group of `member_count` members may store but as it builds a
-/// Commit: [`max_group_state_len`], less [`COMMIT_ROOM_PER_MEMBER`] for each
-/// member and one more.
-///
-/// What a group takes in at rest, skipped keys above all, is still there as
-/// its creator builds the next Commit. Held to [`max_group_state_len`], a
-/// member sending message after message, each skipping as many generations
-/// as allowed, would leave no room for the Commit removing them, the only
-/// thing that rids the group of what they had it take in. Held to less, a
-/// group stored at rest has room for any Commit this library builds.
-///
-/// Everything stored while a Commit is pending is held to it too, the Commit
-/// included: skipped keys taken into the room the Commit takes would still be
-/// there once it is discarded, and leave the next one no room. A group
-/// holding one, the more so the larger the group or the more the Commit adds,
-/// may then have no room to read or send anything until the Commit is
-/// applied or discarded. Discarding it is stored as building it was, see
-/// [`MlsGroup::clear_pending_commit`](crate::cryptography::mls::group::MlsGroup::clear_pending_commit).
-///
-/// A Commit applied, this user's or a member's, stores the record of the
-/// epoch it ends, which holds what the group took in at rest as it was then:
-/// it is stored as the larger of the group it ends and the group it makes. A
-/// removal leaving a group much smaller would otherwise refuse the record of
-/// what the larger group took in, and leave this user in the epoch everybody
-/// else has left.
-pub(crate) const fn max_group_state_len_at_rest(member_count: usize) -> usize {
-    max_group_state_len(member_count) - commit_room(member_count)
-}
+impl GroupStateLimits {
+    /// The most a group of `member_count` members may store as it builds a
+    /// Commit: `base_len`, and `len_per_member` more for each member past two,
+    /// up to `max_members`.
+    ///
+    /// A Commit adding members is stored as the group it makes, those it adds
+    /// counted, and one removing them as the group it removes them from.
+    ///
+    /// Members past the cap do not count: a group that somebody else committed
+    /// past it, which this library never does, is held to what a group of
+    /// `max_members` may store. Nor do members short of two: a group left with
+    /// its creator alone may store what a group of two may.
+    pub const fn max_len(&self, member_count: usize) -> usize {
+        self.base_len + self.len_per_member * (self.counted(member_count) - 2)
+    }
 
-/// What a test lets a group of `member_count` members store at rest: 64 KiB
-/// for two, and 2 KiB more for each member past two, rather than
-/// [`max_group_state_len_at_rest`].
-///
-/// Small enough for a test to reach in two messages, and for a group of a
-/// hundred, some 300 KB at rest, to be refused as it is created or joined, or
-/// as the Commit adding members up to a hundred is applied, where outside
-/// tests it may store 780 KiB. Every other test stores less, its members
-/// counted as outside tests.
-#[cfg(test)]
-pub(crate) const fn max_group_state_len_at_rest_in_tests(member_count: usize) -> usize {
-    64 * 1024 + 2 * 1024 * (counted(member_count) - 2)
-}
+    /// The most a group of `member_count` members may store but as it builds a
+    /// Commit: [`max_len`](Self::max_len), less `commit_room_per_member` for
+    /// each member and one more.
+    ///
+    /// What a group takes in at rest, skipped keys above all, is still there as
+    /// its creator builds the next Commit. Held to [`max_len`](Self::max_len), a
+    /// member sending message after message, each skipping as many generations
+    /// as allowed, would leave no room for the Commit removing them, the only
+    /// thing that rids the group of what they had it take in. Held to less, a
+    /// group stored at rest has room for any Commit this library builds.
+    ///
+    /// Everything stored while a Commit is pending is held to it too, the Commit
+    /// included: skipped keys taken into the room the Commit takes would still be
+    /// there once it is discarded, and leave the next one no room. A group
+    /// holding one, the more so the larger the group or the more the Commit adds,
+    /// may then have no room to read or send anything until the Commit is
+    /// applied or discarded. Discarding it is stored as building it was, see
+    /// [`MlsGroup::clear_pending_commit`](crate::cryptography::mls::group::MlsGroup::clear_pending_commit).
+    ///
+    /// A Commit applied, this user's or a member's, stores the record of the
+    /// epoch it ends, which holds what the group took in at rest as it was then:
+    /// it is stored as the larger of the group it ends and the group it makes. A
+    /// removal leaving a group much smaller would otherwise refuse the record of
+    /// what the larger group took in, and leave this user in the epoch everybody
+    /// else has left.
+    pub const fn max_len_at_rest(&self, member_count: usize) -> usize {
+        self.max_len(member_count) - self.commit_room(member_count)
+    }
 
-/// What a test lets a group of `member_count` members store as it builds a
-/// Commit: [`max_group_state_len_at_rest_in_tests`], and as much room for the
-/// Commit as outside tests, which every Commit a test builds then takes as it
-/// would there.
-#[cfg(test)]
-pub(crate) const fn max_group_state_len_in_tests(member_count: usize) -> usize {
-    max_group_state_len_at_rest_in_tests(member_count) + commit_room(member_count)
-}
+    /// What a test lets a group store rather than `self`: at rest, 64 KiB for
+    /// two, and 2 KiB more for each member past two, and as it builds a Commit,
+    /// that and as much room for the Commit as `self` keeps, which every Commit
+    /// a test builds then takes as it would outside tests.
+    ///
+    /// Small enough for a test to reach in two messages, and for a group of a
+    /// hundred, some 300 KB at rest, to be refused as it is created or joined, or
+    /// as the Commit adding members up to a hundred is applied, where outside
+    /// tests it may store 780 KiB. Every other test stores less, its members
+    /// counted as outside tests.
+    #[cfg(test)]
+    pub(crate) const fn in_tests(&self) -> GroupStateLimits {
+        GroupStateLimits {
+            max_members: self.max_members,
+            base_len: 64 * 1024 + 3 * self.commit_room_per_member,
+            len_per_member: 2 * 1024 + self.commit_room_per_member,
+            commit_room_per_member: self.commit_room_per_member,
+        }
+    }
 
-/// The room kept for a Commit in what a group of `member_count` members may
-/// store, see [`COMMIT_ROOM_PER_MEMBER`].
-const fn commit_room(member_count: usize) -> usize {
-    COMMIT_ROOM_PER_MEMBER * (counted(member_count) + 1)
-}
+    /// The room kept for a Commit in what a group of `member_count` members may
+    /// store, see `commit_room_per_member`.
+    const fn commit_room(&self, member_count: usize) -> usize {
+        self.commit_room_per_member * (self.counted(member_count) + 1)
+    }
 
-/// `member_count` as what a group may store counts it: from two, up to
-/// [`MAX_GROUP_MEMBERS`].
-const fn counted(member_count: usize) -> usize {
-    if member_count < 2 {
-        2
-    } else if member_count > MAX_GROUP_MEMBERS {
-        MAX_GROUP_MEMBERS
-    } else {
-        member_count
+    /// `member_count` as what a group may store counts it: from two, up to
+    /// `max_members`.
+    const fn counted(&self, member_count: usize) -> usize {
+        if member_count < 2 {
+            2
+        } else if member_count > self.max_members {
+            self.max_members
+        } else {
+            member_count
+        }
     }
 }
 
@@ -155,31 +173,26 @@ const fn counted(member_count: usize) -> usize {
 #[derive(Clone, Copy)]
 pub(crate) enum Allowance {
     /// A write building a Commit, of a group of this many members, see
-    /// [`max_group_state_len`].
+    /// [`GroupStateLimits::max_len`].
     BuildingCommit(usize),
     /// Any other write, of a group of this many members, see
-    /// [`max_group_state_len_at_rest`].
+    /// [`GroupStateLimits::max_len_at_rest`].
     AtRest(usize),
 }
 
 impl Allowance {
-    /// How many bytes each record the write stores may hold.
-    fn max_len(self) -> usize {
+    /// How many bytes each record the write stores may hold, under `limits`.
+    fn max_len(self, limits: GroupStateLimits) -> usize {
         #[cfg(test)]
-        if !OUTSIDE_TEST_LIMITS.get() {
-            return match self {
-                Allowance::BuildingCommit(member_count) => {
-                    max_group_state_len_in_tests(member_count)
-                }
-                Allowance::AtRest(member_count) => {
-                    max_group_state_len_at_rest_in_tests(member_count)
-                }
-            };
-        }
+        let limits = if OUTSIDE_TEST_LIMITS.get() {
+            limits
+        } else {
+            limits.in_tests()
+        };
 
         match self {
-            Allowance::BuildingCommit(member_count) => max_group_state_len(member_count),
-            Allowance::AtRest(member_count) => max_group_state_len_at_rest(member_count),
+            Allowance::BuildingCommit(member_count) => limits.max_len(member_count),
+            Allowance::AtRest(member_count) => limits.max_len_at_rest(member_count),
         }
     }
 }
@@ -205,7 +218,7 @@ thread_local! {
 /// large group never holds more than a smaller one may store at rest, where
 /// outside tests the record of an epoch of a group of a hundred, as full as
 /// it may be, holds more than a group of three may, see
-/// [`max_group_state_len_at_rest`].
+/// [`GroupStateLimits::max_len_at_rest`].
 #[cfg(test)]
 pub(crate) fn with_limits_outside_tests<T>(test: impl FnOnce() -> T) -> T {
     /// Puts back the limits there were, however `test` ends.
@@ -287,12 +300,22 @@ impl DeletedGroup {
 pub struct SealedGroupStateStorage {
     store: Arc<dyn MlsStore>,
     sealing_key: SealingKey,
+    limits: &'static GroupStateLimits,
 }
 
 impl SealedGroupStateStorage {
-    /// Creates a storage adapter over `store`.
-    pub fn new(store: Arc<dyn MlsStore>, sealing_key: SealingKey) -> Self {
-        Self { store, sealing_key }
+    /// Creates a storage adapter over `store`, holding every group it stores
+    /// to `limits`.
+    pub fn new(
+        store: Arc<dyn MlsStore>,
+        sealing_key: SealingKey,
+        limits: &'static GroupStateLimits,
+    ) -> Self {
+        Self {
+            store,
+            sealing_key,
+            limits,
+        }
     }
 
     /// Whether a Welcome putting the group with this id at `epoch` is for a
@@ -596,7 +619,7 @@ impl GroupStateStorage for SealedGroupStateStorage {
         epoch_inserts: Vec<EpochRecord>,
         epoch_updates: Vec<EpochRecord>,
     ) -> Result<(), Self::Error> {
-        let max_len = ALLOWANCE.get().max_len();
+        let max_len = ALLOWANCE.get().max_len(*self.limits);
 
         // Refused before anything is written. The epochs are bounded as well: a
         // message read in an epoch the group retains keeps the keys it skipped

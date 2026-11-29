@@ -39,12 +39,27 @@ impl CipherSuite for DefaultCipherSuite {
 /// difference between the two fails every login the way a wrong password does.
 pub(crate) const LOGIN_CONTEXT: &[u8] = b"duckcount:opaque:v1";
 
-/// The parameters of every login's finish step: [LOGIN_CONTEXT], the suite's
-/// defaults otherwise.
-pub(crate) fn login_finish_parameters()
--> ClientLoginFinishParameters<'static, 'static, 'static, DefaultCipherSuite> {
+/// What a product sets of how its logins run: the context both ends mix into
+/// the transcript of each, re-authentications and password changes included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OpaqueProfile {
+    /// What both sides mix into the transcript of every login, which only
+    /// completes between two ends holding the same one.
+    pub(crate) login_context: &'static [u8],
+}
+
+/// DuckCount's logins, under [LOGIN_CONTEXT].
+pub(crate) const DUCKCOUNT_OPAQUE: OpaqueProfile = OpaqueProfile {
+    login_context: LOGIN_CONTEXT,
+};
+
+/// The parameters of every login's finish step: the login context of
+/// `profile`, the suite's defaults otherwise.
+pub(crate) fn login_finish_parameters(
+    profile: &'static OpaqueProfile,
+) -> ClientLoginFinishParameters<'static, 'static, 'static, DefaultCipherSuite> {
     ClientLoginFinishParameters {
-        context: Some(LOGIN_CONTEXT),
+        context: Some(profile.login_context),
         ..Default::default()
     }
 }

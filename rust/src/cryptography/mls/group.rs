@@ -84,13 +84,12 @@ use mls_rs::group::{
 use mls_rs::{Group, MlsMessage, MlsMessageDescription, WireFormat};
 use mls_rs_core::crypto::SignaturePublicKey;
 
+#[cfg(doc)]
+use crate::cryptography::mls::MAX_GROUP_MEMBERS;
 use crate::cryptography::mls::{
-    MAX_GROUP_MEMBERS, MlsError,
+    MlsError, MlsProfile,
     config::{DuckCountMlsConfig, with_commit_policy},
-    identity::{
-        credential::user_uuid_from,
-        fingerprint::{FINGERPRINT_DOMAIN, fingerprint},
-    },
+    identity::{credential::user_uuid_from, fingerprint::fingerprint},
     invitation::{pin_invitees, shared_welcome, validate_invitees, welcome_payload_extensions},
     storage::{
         group_state::{Allowance, with_allowance},
@@ -112,6 +111,7 @@ use crate::cryptography::mls::{
 pub struct MlsGroup {
     group: Mutex<Group<DuckCountMlsConfig>>,
     pins: IdentityPinStore,
+    profile: &'static MlsProfile,
 }
 
 #[uniffi::export]
@@ -233,7 +233,11 @@ impl MlsGroup {
                 let signature_key = member.signing_identity.signature_key.to_vec();
 
                 Ok(MemberInfo {
-                    fingerprint: fingerprint(FINGERPRINT_DOMAIN, &user_uuid, &signature_key),
+                    fingerprint: fingerprint(
+                        self.profile.fingerprint_domain,
+                        &user_uuid,
+                        &signature_key,
+                    ),
                     user_uuid,
                     signature_key,
                 })
@@ -499,7 +503,7 @@ impl MlsGroup {
 
         let member_count = member_count(&group) + invitees.len();
 
-        if member_count > MAX_GROUP_MEMBERS {
+        if member_count > self.profile.group_state_limits.max_members {
             return Err(MlsError::TooManyMembers);
         }
 
@@ -1042,11 +1046,17 @@ impl std::fmt::Debug for MlsGroup {
 impl MlsGroup {
     /// Wraps a loaded mls-rs group. `pins` is where [`add_members`](Self::add_members),
     /// [`pin_members`](Self::pin_members) and [`pin_member`](Self::pin_member)
-    /// record the keys they pin.
-    pub(crate) fn new(group: Group<DuckCountMlsConfig>, pins: IdentityPinStore) -> Self {
+    /// record the keys they pin, and `profile` the one of the client that
+    /// loaded it.
+    pub(crate) fn new(
+        group: Group<DuckCountMlsConfig>,
+        pins: IdentityPinStore,
+        profile: &'static MlsProfile,
+    ) -> Self {
         MlsGroup {
             group: Mutex::new(group),
             pins,
+            profile,
         }
     }
 
@@ -1167,7 +1177,7 @@ fn exported_content_key(
 
 /// Stores `group` at rest, holding it to what a group of the members it has
 /// may store but as it builds a Commit, see
-/// [`max_group_state_len_at_rest`](crate::cryptography::mls::storage::group_state::max_group_state_len_at_rest).
+/// [`GroupStateLimits::max_len_at_rest`](crate::cryptography::mls::storage::group_state::GroupStateLimits::max_len_at_rest).
 ///
 /// A group holding a pending Commit is held to it too, the Commit included:
 /// an addition many times the group's size, or any Commit of a large group,
@@ -1190,7 +1200,7 @@ pub(crate) fn store(group: &mut Group<DuckCountMlsConfig>) -> Result<(), MlsErro
 ///
 /// The record of the epoch a Commit ends goes with it, holding what the group
 /// took in as it was then, see
-/// [`max_group_state_len_at_rest`](crate::cryptography::mls::storage::group_state::max_group_state_len_at_rest).
+/// [`GroupStateLimits::max_len_at_rest`](crate::cryptography::mls::storage::group_state::GroupStateLimits::max_len_at_rest).
 ///
 /// # Errors
 ///

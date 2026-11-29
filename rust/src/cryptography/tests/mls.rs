@@ -32,41 +32,50 @@ mod tests {
 
     use crate::cryptography::hashing::group_id;
     use crate::cryptography::mls::client::MlsClient;
-    use crate::cryptography::mls::config::{
-        KEY_PACKAGE_LIFETIME, KEY_PACKAGE_RETENTION_AFTER_EXPIRY, mls_rules,
-    };
+    use crate::cryptography::mls::config::mls_rules;
     use crate::cryptography::mls::group::MlsGroup;
     use crate::cryptography::mls::group_expense::{
         self, GroupExpenseBeneficiary, GroupExpenseDeletion, GroupExpenseVersion,
         verify_group_expense, verify_group_expense_deletion,
     };
-    use crate::cryptography::mls::group_id::{CHANNEL_NONCE_EXTENSION, DUCKCOUNT_GROUP_IDS};
+    use crate::cryptography::mls::group_id::{
+        CHANNEL_NONCE_EXTENSION, DUCKCOUNT_GROUP_IDS, GroupIdScheme,
+    };
     use crate::cryptography::mls::group_information::{
         self, GroupInformation, verify_group_information,
     };
-    use crate::cryptography::mls::identity::fingerprint::{FINGERPRINT_DOMAIN, safety_number};
+    use crate::cryptography::mls::identity::fingerprint::{
+        FINGERPRINT_DOMAIN, fingerprint, safety_number,
+    };
     use crate::cryptography::mls::invitation::{
         WELCOME_PAYLOAD_EXTENSION, welcome_payload_extensions,
     };
-    use crate::cryptography::mls::key_package::generate_key_packages::MAX_ONE_TIME_KEY_PACKAGES_PER_PUBLICATION;
     use crate::cryptography::mls::one_time_expense::{
         self, OneTimeExpenseBeneficiary, OneTimeExpenseManifest, OneTimeExpenseSettledMark,
         SealedValue, verify_one_time_expense, verify_one_time_expense_settled_mark,
     };
     use crate::cryptography::mls::sign_content::{self, labelled};
     use crate::cryptography::mls::storage::group_state::{
-        max_group_state_len, max_group_state_len_at_rest, max_group_state_len_at_rest_in_tests,
-        max_group_state_len_in_tests, with_limits_outside_tests,
+        GroupStateLimits, with_limits_outside_tests,
     };
     use crate::cryptography::mls::storage::sealed_record::SealingKey;
     use crate::cryptography::mls::storage::{MlsNamespace, MlsStore, MlsStoreError};
     use crate::cryptography::mls::types::{
         CommitPolicy, GroupRejoin, InviteeKeyPackage, ProcessedMessage, VouchedMember,
     };
-    use crate::cryptography::mls::{CIPHER_SUITE, MAX_GROUP_MEMBERS, MlsError, max_group_members};
+    use crate::cryptography::mls::{
+        CIPHER_SUITE, DUCKCOUNT_MLS, MAX_GROUP_MEMBERS, MlsError, MlsProfile, max_group_members,
+    };
     use crate::cryptography::tests::{from_hex, to_hex};
 
     const SECRET: &[u8] = b"&eHml-C_AFyWdylXLd50";
+
+    /// What a group may store under DuckCount's profile.
+    const LIMITS: GroupStateLimits = DUCKCOUNT_MLS.group_state_limits;
+
+    /// What a test lets a group store under DuckCount's profile, see
+    /// [`GroupStateLimits::in_tests`].
+    const LIMITS_IN_TESTS: GroupStateLimits = LIMITS.in_tests();
 
     /// Stored records, keyed by namespace tag and key.
     type Records = HashMap<(u8, Vec<u8>), Vec<u8>>;
@@ -160,6 +169,23 @@ mod tests {
             let store = TestStore::new();
 
             let client = MlsClient::new(uuid.clone(), SECRET.to_vec(), store.clone()).unwrap();
+
+            TestUser {
+                uuid,
+                store,
+                client,
+            }
+        }
+
+        /// [`TestUser::new`], whose client runs under `profile` rather than
+        /// DuckCount's.
+        fn under(profile: &'static MlsProfile) -> Self {
+            let uuid = Uuid::new_v4().to_string();
+            let store = TestStore::new();
+
+            let client =
+                MlsClient::with_profile(uuid.clone(), SECRET.to_vec(), store.clone(), profile)
+                    .unwrap();
 
             TestUser {
                 uuid,
@@ -2191,7 +2217,7 @@ mod tests {
 
         // Everything stored up to the refusal, its update pending, was within
         // what a group of two may store at rest.
-        assert!(before <= max_group_state_len_at_rest_in_tests(2));
+        assert!(before <= LIMITS_IN_TESTS.max_len_at_rest(2));
         assert!(victor_group.has_pending_commit().unwrap());
     }
 
@@ -3247,22 +3273,59 @@ mod tests {
     fn test_a_group_may_store_more_for_each_member_past_two_up_to_the_cap() {
         // A group of two, as a direct channel or a contact request is, may
         // store what it always could, and so may one left with a single member.
-        assert_eq!(max_group_state_len(2), 512 * 1024);
-        assert_eq!(max_group_state_len(1), 512 * 1024);
+        assert_eq!(LIMITS.max_len(2), 512 * 1024);
+        assert_eq!(LIMITS.max_len(1), 512 * 1024);
 
-        assert_eq!(max_group_state_len(3), (512 + 12) * 1024);
-        assert_eq!(max_group_state_len(MAX_GROUP_MEMBERS), 1_728_512);
+        assert_eq!(LIMITS.max_len(3), (512 + 12) * 1024);
+        assert_eq!(LIMITS.max_len(MAX_GROUP_MEMBERS), 1_728_512);
 
         // A group somebody committed past the cap may store no more.
-        assert_eq!(max_group_state_len(MAX_GROUP_MEMBERS + 1), 1_728_512);
+        assert_eq!(LIMITS.max_len(MAX_GROUP_MEMBERS + 1), 1_728_512);
 
         // At rest, less the room kept for the Commit it builds next.
-        assert_eq!(max_group_state_len_at_rest(2), (512 - 27) * 1024);
-        assert_eq!(max_group_state_len_at_rest(1), (512 - 27) * 1024);
+        assert_eq!(LIMITS.max_len_at_rest(2), (512 - 27) * 1024);
+        assert_eq!(LIMITS.max_len_at_rest(1), (512 - 27) * 1024);
 
-        assert_eq!(max_group_state_len_at_rest(3), (512 + 12 - 36) * 1024);
-        assert_eq!(max_group_state_len_at_rest(MAX_GROUP_MEMBERS), 797_696);
-        assert_eq!(max_group_state_len_at_rest(MAX_GROUP_MEMBERS + 1), 797_696);
+        assert_eq!(LIMITS.max_len_at_rest(3), (512 + 12 - 36) * 1024);
+        assert_eq!(LIMITS.max_len_at_rest(MAX_GROUP_MEMBERS), 797_696);
+        assert_eq!(LIMITS.max_len_at_rest(MAX_GROUP_MEMBERS + 1), 797_696);
+    }
+
+    /// What a test lets a group store: at rest, 64 KiB for two and 2 KiB more
+    /// for each member past two, up to the cap, and as it builds a Commit, as
+    /// much more as outside tests.
+    #[test]
+    fn test_a_test_lets_a_group_store_64_kib_and_2_kib_a_member_at_rest() {
+        assert_eq!(LIMITS_IN_TESTS.max_len_at_rest(2), 64 * 1024);
+        assert_eq!(LIMITS_IN_TESTS.max_len_at_rest(1), 64 * 1024);
+
+        assert_eq!(LIMITS_IN_TESTS.max_len_at_rest(3), 66 * 1024);
+        assert_eq!(
+            LIMITS_IN_TESTS.max_len_at_rest(MAX_GROUP_MEMBERS),
+            (64 + 2 * 98) * 1024
+        );
+        assert_eq!(
+            LIMITS_IN_TESTS.max_len_at_rest(MAX_GROUP_MEMBERS + 1),
+            (64 + 2 * 98) * 1024
+        );
+
+        for member_count in [1, 2, 3, 22, MAX_GROUP_MEMBERS, MAX_GROUP_MEMBERS + 1] {
+            assert_eq!(
+                LIMITS_IN_TESTS.max_len(member_count)
+                    - LIMITS_IN_TESTS.max_len_at_rest(member_count),
+                LIMITS.max_len(member_count) - LIMITS.max_len_at_rest(member_count)
+            );
+        }
+
+        assert_eq!(
+            LIMITS_IN_TESTS,
+            GroupStateLimits {
+                max_members: 100,
+                base_len: 91 * 1024,
+                len_per_member: 11 * 1024,
+                commit_room_per_member: 9 * 1024,
+            }
+        );
     }
 
     /// A [`GroupStateStorage`] keeping nothing, but how large the largest
@@ -3367,7 +3430,7 @@ mod tests {
 
         let at_rest_of_a_hundred = largest.take();
 
-        assert!(at_rest_of_a_hundred <= max_group_state_len_at_rest(MAX_GROUP_MEMBERS));
+        assert!(at_rest_of_a_hundred <= LIMITS.max_len_at_rest(MAX_GROUP_MEMBERS));
 
         // Then their removal.
         let hundredth_index = group
@@ -3394,13 +3457,13 @@ mod tests {
             (at_rest_of_a_hundred, pending_removal, MAX_GROUP_MEMBERS),
         ] {
             // Past what a group of two may store.
-            assert!(pending > max_group_state_len(2));
+            assert!(pending > LIMITS.max_len(2));
 
             // Within what a hundred may, from a group as full at rest as it
             // may be.
             assert!(
-                max_group_state_len_at_rest(at_rest_before) + (pending - at_rest)
-                    <= max_group_state_len(MAX_GROUP_MEMBERS)
+                LIMITS.max_len_at_rest(at_rest_before) + (pending - at_rest)
+                    <= LIMITS.max_len(MAX_GROUP_MEMBERS)
             );
         }
     }
@@ -3452,8 +3515,8 @@ mod tests {
         for (user, group) in [(&alice, &alice_group), (&bob, &bob_group)] {
             let stored = stored_state_len(user, &group.mls_group_id().unwrap());
 
-            assert!(stored > max_group_state_len_at_rest_in_tests(2));
-            assert!(stored <= max_group_state_len_at_rest_in_tests(22));
+            assert!(stored > LIMITS_IN_TESTS.max_len_at_rest(2));
+            assert!(stored <= LIMITS_IN_TESTS.max_len_at_rest(22));
         }
     }
 
@@ -3473,8 +3536,8 @@ mod tests {
 
         let pending = stored_state_len(&alice, &group_id);
 
-        assert!(pending > max_group_state_len_in_tests(2));
-        assert!(pending <= max_group_state_len_in_tests(22));
+        assert!(pending > LIMITS_IN_TESTS.max_len(2));
+        assert!(pending <= LIMITS_IN_TESTS.max_len(22));
 
         // Applied by Alice, and by Bob as he reads it.
         accept(&groups[0]);
@@ -3486,8 +3549,8 @@ mod tests {
         for user in [&alice, &bob] {
             let stored = stored_state_len(user, &group_id);
 
-            assert!(stored > max_group_state_len_at_rest_in_tests(2));
-            assert!(stored <= max_group_state_len_at_rest_in_tests(22));
+            assert!(stored > LIMITS_IN_TESTS.max_len_at_rest(2));
+            assert!(stored <= LIMITS_IN_TESTS.max_len_at_rest(22));
         }
     }
 
@@ -3516,8 +3579,8 @@ mod tests {
 
         let stored = stored_state_len(&alice, &creation.mls_group_id);
 
-        assert!(stored > max_group_state_len_in_tests(2));
-        assert!(stored <= max_group_state_len_in_tests(22));
+        assert!(stored > LIMITS_IN_TESTS.max_len(2));
+        assert!(stored <= LIMITS_IN_TESTS.max_len(22));
     }
 
     #[test]
@@ -3535,8 +3598,8 @@ mod tests {
 
         let stored = stored_state_len(&bob, &bob_group.mls_group_id().unwrap());
 
-        assert!(stored > max_group_state_len_at_rest_in_tests(2));
-        assert!(stored <= max_group_state_len_at_rest_in_tests(10));
+        assert!(stored > LIMITS_IN_TESTS.max_len_at_rest(2));
+        assert!(stored <= LIMITS_IN_TESTS.max_len_at_rest(10));
     }
 
     /// A group Alice created, see [`establish_group_with_mallory`].
@@ -3679,12 +3742,10 @@ mod tests {
             &group.alice_group,
             &alice,
             &alice.uuid,
-            max_group_state_len_at_rest_in_tests(8),
+            LIMITS_IN_TESTS.max_len_at_rest(8),
         );
 
-        assert!(
-            stored_state_len(&alice, &group_id) > max_group_state_len_at_rest_in_tests(8) - 1024
-        );
+        assert!(stored_state_len(&alice, &group_id) > LIMITS_IN_TESTS.max_len_at_rest(8) - 1024);
 
         // She still adds somebody, and removes Mallory.
         group
@@ -3739,7 +3800,7 @@ mod tests {
                 &group.bob_group,
                 &bob,
                 &alice.uuid,
-                max_group_state_len_at_rest(MAX_GROUP_MEMBERS),
+                LIMITS.max_len_at_rest(MAX_GROUP_MEMBERS),
             );
 
             let removal = group
@@ -3764,7 +3825,7 @@ mod tests {
                 .max()
                 .unwrap();
 
-            assert!(largest_record > max_group_state_len_at_rest(3));
+            assert!(largest_record > LIMITS.max_len_at_rest(3));
 
             // Bob is in the epoch Alice is in.
             let message = group
@@ -4881,12 +4942,15 @@ mod tests {
     /// holds at most, as the DuckCount API takes them.
     #[test]
     fn test_key_packages_are_published_and_kept_as_known() {
-        assert_eq!(KEY_PACKAGE_LIFETIME, Duration::from_secs(7_776_000));
         assert_eq!(
-            KEY_PACKAGE_RETENTION_AFTER_EXPIRY,
+            DUCKCOUNT_MLS.key_package_lifetime,
             Duration::from_secs(7_776_000)
         );
-        assert_eq!(MAX_ONE_TIME_KEY_PACKAGES_PER_PUBLICATION, 100);
+        assert_eq!(
+            DUCKCOUNT_MLS.key_package_retention_after_expiry,
+            Duration::from_secs(7_776_000)
+        );
+        assert_eq!(DUCKCOUNT_MLS.max_one_time_key_packages_per_publication, 100);
 
         let alice = TestUser::new();
 
@@ -4904,6 +4968,251 @@ mod tests {
         }
     }
 
+    /// Pins every value DuckCount's clients run under, which the uniffi
+    /// constructors open every client with.
+    #[test]
+    fn test_duckcount_runs_mls_under_its_own_profile() {
+        assert_eq!(
+            DUCKCOUNT_MLS,
+            MlsProfile {
+                group_ids: DUCKCOUNT_GROUP_IDS,
+                fingerprint_domain: b"DuckCount MLS identity fingerprint v1",
+                group_state_limits: GroupStateLimits {
+                    max_members: 100,
+                    base_len: 512 * 1024,
+                    len_per_member: 12 * 1024,
+                    commit_room_per_member: 9 * 1024,
+                },
+                key_package_lifetime: Duration::from_secs(7_776_000),
+                key_package_retention_after_expiry: Duration::from_secs(7_776_000),
+                max_one_time_key_packages_per_publication: 100,
+            }
+        );
+    }
+
+    /// A profile other than DuckCount's, as another product's would be: its
+    /// own domains and nonce extension, groups of two at most, and key
+    /// packages lasting a day, three at a time.
+    const OTHER_MLS: MlsProfile = MlsProfile {
+        group_ids: GroupIdScheme {
+            server_domain: b"Other MLS group id v1",
+            nonce_domain: b"Other MLS channel id v1",
+            nonce_extension: ExtensionType::new(0xF0EE),
+            nonce_length: 16,
+        },
+        fingerprint_domain: b"Other MLS identity fingerprint v1",
+        group_state_limits: GroupStateLimits {
+            max_members: 2,
+            ..LIMITS
+        },
+        key_package_lifetime: Duration::from_secs(24 * 60 * 60),
+        key_package_retention_after_expiry: Duration::from_secs(0),
+        max_one_time_key_packages_per_publication: 3,
+    };
+
+    /// [`OTHER_MLS`], with groups of three at most.
+    const OTHER_MLS_OF_THREE: MlsProfile = MlsProfile {
+        group_state_limits: GroupStateLimits {
+            max_members: 3,
+            ..LIMITS
+        },
+        ..OTHER_MLS
+    };
+
+    #[test]
+    fn test_a_client_publishes_key_packages_as_its_profile_says() {
+        let alice = TestUser::under(&OTHER_MLS);
+
+        let before = now();
+        let bundle = alice.client.generate_key_packages(5).unwrap();
+        let after = now();
+
+        assert_eq!(bundle.one_time_key_packages.len(), 3);
+        assert_eq!(alice.store.count(MlsNamespace::KeyPackage), 4);
+
+        for key_package in
+            std::iter::once(&bundle.last_resort_key_package).chain(&bundle.one_time_key_packages)
+        {
+            assert!((before + 86_400..=after + 86_400).contains(&expiration_of(key_package)));
+        }
+    }
+
+    /// The ids a client gives and checks, and the fingerprints and safety
+    /// numbers it shows, are its profile's: a client under DuckCount's refuses
+    /// a Welcome from one under another, to a group the DuckCount API holds as
+    /// to a channel.
+    #[test]
+    fn test_a_client_derives_ids_and_fingerprints_under_its_profile() {
+        let alice = TestUser::under(&OTHER_MLS);
+        let bob = TestUser::under(&OTHER_MLS);
+        let carol = TestUser::new();
+
+        let group_uuid = new_group_uuid();
+        let groups = establish_group_as(&group_uuid, &alice, &[&bob]);
+
+        assert_eq!(
+            groups[1].mls_group_id().unwrap(),
+            OTHER_MLS.group_ids.server_group_id(&group_uuid)
+        );
+        assert_ne!(
+            groups[1].mls_group_id().unwrap(),
+            DUCKCOUNT_GROUP_IDS.server_group_id(&group_uuid)
+        );
+
+        for member in groups[1].members().unwrap() {
+            assert_eq!(
+                member.fingerprint,
+                fingerprint(
+                    OTHER_MLS.fingerprint_domain,
+                    &member.user_uuid,
+                    &member.signature_key
+                )
+            );
+        }
+
+        assert_eq!(
+            alice.client.safety_number(bob.uuid.clone()).unwrap(),
+            Some(safety_number(
+                OTHER_MLS.fingerprint_domain,
+                &alice.uuid,
+                &alice.client.signature_public_key(),
+                &bob.uuid,
+                &bob.client.signature_public_key(),
+            ))
+        );
+
+        let channel = alice
+            .client
+            .create_group(None, vec![bob.invitation()], None)
+            .unwrap();
+
+        assert_eq!(
+            bob.client
+                .join_group(channel.welcome, None, vec![alice.uuid.clone()], true)
+                .unwrap(),
+            channel.mls_group_id
+        );
+
+        for group_uuid in [Some(new_group_uuid()), None] {
+            let creation = alice
+                .client
+                .create_group(group_uuid.clone(), vec![carol.invitation()], None)
+                .unwrap();
+
+            assert!(matches!(
+                carol
+                    .client
+                    .join_group(creation.welcome, group_uuid, vec![alice.uuid.clone()], true)
+                    .unwrap_err(),
+                MlsError::UnexpectedGroupId
+            ));
+        }
+    }
+
+    /// A client holds a group it creates, adds members to or joins to the
+    /// most members its profile allows.
+    #[test]
+    fn test_a_client_holds_groups_to_the_members_its_profile_allows() {
+        let alice = TestUser::under(&OTHER_MLS);
+        let bob = TestUser::under(&OTHER_MLS);
+        let carol = TestUser::under(&OTHER_MLS_OF_THREE);
+
+        assert!(matches!(
+            alice
+                .client
+                .create_group(
+                    Some(new_group_uuid()),
+                    vec![bob.invitation(), carol.invitation()],
+                    None,
+                )
+                .unwrap_err(),
+            MlsError::TooManyMembers
+        ));
+
+        let groups = establish_group(&alice, &[&bob]);
+
+        assert!(matches!(
+            groups[0]
+                .add_members(vec![carol.invitation()], None)
+                .unwrap_err(),
+            MlsError::TooManyMembers
+        ));
+
+        let dave = TestUser::under(&OTHER_MLS_OF_THREE);
+        let group_uuid = new_group_uuid();
+
+        let creation = carol
+            .client
+            .create_group(
+                Some(group_uuid.clone()),
+                vec![bob.invitation(), dave.invitation()],
+                None,
+            )
+            .unwrap();
+
+        assert!(matches!(
+            bob.client
+                .join_group(
+                    creation.welcome.clone(),
+                    Some(group_uuid.clone()),
+                    uuids(&[&carol, &dave]),
+                    true,
+                )
+                .unwrap_err(),
+            MlsError::TooManyMembers
+        ));
+
+        dave.client
+            .join_group(
+                creation.welcome,
+                Some(group_uuid),
+                uuids(&[&carol, &bob]),
+                true,
+            )
+            .unwrap();
+    }
+
+    /// A client stores a group within its profile's limits, or, in a test,
+    /// within the limits a test derives from them.
+    #[test]
+    fn test_a_client_stores_groups_within_its_profiles_limits() {
+        const TINY_MLS: MlsProfile = MlsProfile {
+            group_state_limits: GroupStateLimits {
+                max_members: 100,
+                base_len: 4 * 1024,
+                len_per_member: 0,
+                commit_room_per_member: 0,
+            },
+            ..DUCKCOUNT_MLS
+        };
+
+        let alice = TestUser::under(&TINY_MLS);
+        let bob = TestUser::new();
+
+        with_limits_outside_tests(|| {
+            assert!(matches!(
+                alice
+                    .client
+                    .create_group(Some(new_group_uuid()), vec![bob.invitation()], None)
+                    .unwrap_err(),
+                MlsError::GroupStateTooLarge
+            ));
+
+            bob.client
+                .create_group(
+                    Some(new_group_uuid()),
+                    vec![TestUser::new().invitation()],
+                    None,
+                )
+                .unwrap();
+        });
+
+        alice
+            .client
+            .create_group(Some(new_group_uuid()), vec![bob.invitation()], None)
+            .unwrap();
+    }
+
     #[test]
     fn test_pruning_deletes_key_packages_only_once_they_have_expired() {
         let bob = TestUser::new();
@@ -4913,7 +5222,7 @@ mod tests {
         // The last-resort key package and the three one-time ones.
         assert_eq!(bob.store.count(MlsNamespace::KeyPackage), 4);
 
-        let expiry = now() + KEY_PACKAGE_LIFETIME.as_secs();
+        let expiry = now() + DUCKCOUNT_MLS.key_package_lifetime.as_secs();
 
         let pruned = bob
             .client
@@ -4940,7 +5249,9 @@ mod tests {
         let invitation = bob.invitation();
 
         bob.client
-            .prune_key_packages_expired_before(now() + KEY_PACKAGE_LIFETIME.as_secs() + 60 * 60)
+            .prune_key_packages_expired_before(
+                now() + DUCKCOUNT_MLS.key_package_lifetime.as_secs() + 60 * 60,
+            )
             .unwrap();
 
         let creation = alice
@@ -5049,7 +5360,9 @@ mod tests {
         // While that key package is held the Welcome still opens, and the record
         // is what refuses it.
         bob.client
-            .prune_key_packages_expired_before(now() + KEY_PACKAGE_LIFETIME.as_secs() - 60)
+            .prune_key_packages_expired_before(
+                now() + DUCKCOUNT_MLS.key_package_lifetime.as_secs() - 60,
+            )
             .unwrap();
 
         assert_eq!(deleted_group_records(&bob), 1);
@@ -5062,7 +5375,9 @@ mod tests {
 
         // Pruned with it, the record goes, and the Welcome no longer opens at all.
         bob.client
-            .prune_key_packages_expired_before(now() + KEY_PACKAGE_LIFETIME.as_secs() + 60)
+            .prune_key_packages_expired_before(
+                now() + DUCKCOUNT_MLS.key_package_lifetime.as_secs() + 60,
+            )
             .unwrap();
 
         assert_eq!(bob.store.count(MlsNamespace::KeyPackage), 0);
@@ -5177,7 +5492,7 @@ mod tests {
                 .unwrap(),
         );
 
-        assert!(openable_until >= now() + KEY_PACKAGE_LIFETIME.as_secs() - 60);
+        assert!(openable_until >= now() + DUCKCOUNT_MLS.key_package_lifetime.as_secs() - 60);
 
         // Generated after the deletion, so expiring after what the record holds.
         std::thread::sleep(std::time::Duration::from_secs(2));

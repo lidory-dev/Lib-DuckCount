@@ -10,15 +10,14 @@ use mls_rs::{Client, ExtensionList, Group, MlsMessage};
 use mls_rs_core::crypto::{SignaturePublicKey, SignatureSecretKey};
 
 use crate::cryptography::mls::{
-    MAX_GROUP_MEMBERS, MlsError,
-    config::{DuckCountMlsConfig, KEY_PACKAGE_RETENTION_AFTER_EXPIRY, build_client},
+    DUCKCOUNT_MLS, MlsError, MlsProfile,
+    config::{DuckCountMlsConfig, build_client},
     group::{MlsGroup, expected_peers, peers, pin_peers, store},
     group_expense::{self, GroupExpenseDeletion, GroupExpenseVersion},
-    group_id,
     group_information::{self, GroupInformation},
     identity::{
         credential::{credential_for, user_uuid_from},
-        fingerprint::{FINGERPRINT_DOMAIN, safety_number},
+        fingerprint::safety_number,
         pinning_provider::PinningIdentityProvider,
         signature_key::{self, SignatureKeyPair},
     },
@@ -37,6 +36,8 @@ use crate::cryptography::mls::{
         WelcomeInspection,
     },
 };
+#[cfg(doc)]
+use crate::cryptography::mls::{MAX_GROUP_MEMBERS, group_id};
 
 /// The highest epoch a Welcome, or a GroupInfo a rejoin is built from, may
 /// put a joined group at.
@@ -89,6 +90,7 @@ pub struct MlsClient {
     pins: IdentityPinStore,
     group_states: SealedGroupStateStorage,
     key_packages: SealedKeyPackageStorage,
+    profile: &'static MlsProfile,
 }
 
 #[uniffi::export]
@@ -124,11 +126,7 @@ impl MlsClient {
         secret: Vec<u8>,
         store: Arc<dyn MlsStore>,
     ) -> Result<Self, MlsError> {
-        let sealing_key = SealingKey::load_or_create(&secret, &store)?;
-
-        let signature_key_pair = signature_key::load_or_create(&store, &sealing_key, &user_uuid)?;
-
-        Self::assemble(user_uuid, store, sealing_key, signature_key_pair)
+        Self::with_profile(user_uuid, secret, store, &DUCKCOUNT_MLS)
     }
 
     /// Opens the MLS client for a user, installing a signature key recovered
@@ -166,16 +164,14 @@ impl MlsClient {
         signature_private_key: Vec<u8>,
         signature_public_key: Vec<u8>,
     ) -> Result<Self, MlsError> {
-        let sealing_key = SealingKey::load_or_create(&secret, &store)?;
-
-        let signature_key_pair = SignatureKeyPair {
-            secret: SignatureSecretKey::from(signature_private_key),
-            public: SignaturePublicKey::new(signature_public_key),
-        };
-
-        signature_key::save(&store, &sealing_key, &user_uuid, &signature_key_pair)?;
-
-        Self::assemble(user_uuid, store, sealing_key, signature_key_pair)
+        Self::restore_with_profile(
+            user_uuid,
+            secret,
+            store,
+            signature_private_key,
+            signature_public_key,
+            &DUCKCOUNT_MLS,
+        )
     }
 
     /// The user's MLS signature public key.
@@ -310,7 +306,11 @@ impl MlsClient {
     pub fn generate_key_packages(&self, one_time_count: u32) -> Result<KeyPackageBundle, MlsError> {
         let client = self.client.lock().map_err(|_| MlsError::LockPoisoned)?;
 
-        generate_key_packages(&client, one_time_count)
+        generate_key_packages(
+            &client,
+            one_time_count,
+            self.profile.max_one_time_key_packages_per_publication,
+        )
     }
 
     /// Deletes the secrets of the key packages that expired long enough ago
@@ -336,7 +336,7 @@ impl MlsClient {
     pub fn prune_key_packages(&self) -> Result<u32, MlsError> {
         let expired_before = MlsTime::now()
             .seconds_since_epoch()
-            .saturating_sub(KEY_PACKAGE_RETENTION_AFTER_EXPIRY.as_secs());
+            .saturating_sub(self.profile.key_package_retention_after_expiry.as_secs());
 
         self.prune_key_packages_expired_before(expired_before)
     }
@@ -400,7 +400,7 @@ impl MlsClient {
     ) -> Result<GroupCreation, MlsError> {
         // This user counts. Before anything else, so that a list the host let
         // grow too long costs nothing, not even a pin.
-        if invitees.len() + 1 > MAX_GROUP_MEMBERS {
+        if invitees.len() + 1 > self.profile.group_state_limits.max_members {
             return Err(MlsError::TooManyMembers);
         }
 
@@ -416,8 +416,10 @@ impl MlsClient {
 
         let client = self.client.lock().map_err(|_| MlsError::LockPoisoned)?;
 
-        let (group_id, mut group_info_extensions) =
-            group_id::DUCKCOUNT_GROUP_IDS.new_mls_group_id(group_uuid.as_deref());
+        let (group_id, mut group_info_extensions) = self
+            .profile
+            .group_ids
+            .new_mls_group_id(group_uuid.as_deref());
 
         let mut group = client.create_group_with_id(
             group_id.clone(),
@@ -803,7 +805,7 @@ impl MlsClient {
             &vouched_members,
         )?;
 
-        let group_id = group_id::DUCKCOUNT_GROUP_IDS.server_group_id(&expected_group_uuid);
+        let group_id = self.profile.group_ids.server_group_id(&expected_group_uuid);
 
         self.delete_held_group(&client, &group_id)?;
         self.group_states.delete_epochs(&group_id)?;
@@ -847,7 +849,11 @@ impl MlsClient {
 
         let group = client.load_group(&mls_group_id)?;
 
-        Ok(Arc::new(MlsGroup::new(group, self.pins.clone())))
+        Ok(Arc::new(MlsGroup::new(
+            group,
+            self.pins.clone(),
+            self.profile,
+        )))
     }
 
     /// Deletes a group's stored state and every retained prior epoch.
@@ -912,7 +918,7 @@ impl MlsClient {
             .pinned_key(&peer_user_uuid)?
             .map(|peer_signature_key| {
                 safety_number(
-                    FINGERPRINT_DOMAIN,
+                    self.profile.fingerprint_domain,
                     &self.user_uuid,
                     self.signature_key_pair.public.as_ref(),
                     &peer_user_uuid,
@@ -1000,6 +1006,41 @@ struct OpenedWelcome {
 }
 
 impl MlsClient {
+    /// [`new`](Self::new), under `profile` rather than DuckCount's.
+    pub fn with_profile(
+        user_uuid: String,
+        secret: Vec<u8>,
+        store: Arc<dyn MlsStore>,
+        profile: &'static MlsProfile,
+    ) -> Result<Self, MlsError> {
+        let sealing_key = SealingKey::load_or_create(&secret, &store)?;
+
+        let signature_key_pair = signature_key::load_or_create(&store, &sealing_key, &user_uuid)?;
+
+        Self::assemble(user_uuid, store, sealing_key, signature_key_pair, profile)
+    }
+
+    /// [`restore`](Self::restore), under `profile` rather than DuckCount's.
+    pub fn restore_with_profile(
+        user_uuid: String,
+        secret: Vec<u8>,
+        store: Arc<dyn MlsStore>,
+        signature_private_key: Vec<u8>,
+        signature_public_key: Vec<u8>,
+        profile: &'static MlsProfile,
+    ) -> Result<Self, MlsError> {
+        let sealing_key = SealingKey::load_or_create(&secret, &store)?;
+
+        let signature_key_pair = SignatureKeyPair {
+            secret: SignatureSecretKey::from(signature_private_key),
+            public: SignaturePublicKey::new(signature_public_key),
+        };
+
+        signature_key::save(&store, &sealing_key, &user_uuid, &signature_key_pair)?;
+
+        Self::assemble(user_uuid, store, sealing_key, signature_key_pair, profile)
+    }
+
     /// Joins the group `welcome` is for in memory, through every check a join
     /// makes whoever the host expects in it, the group's id checked against
     /// the one derived for `expected_group_uuid`.
@@ -1032,7 +1073,7 @@ impl MlsClient {
         // the group the host expects keeps them from giving a channel or a
         // contact request the id of a group the API holds, or a Welcome to one
         // group the id of another, or making it as large as they like.
-        group_id::DUCKCOUNT_GROUP_IDS.check(
+        self.profile.group_ids.check(
             group.group_id(),
             expected_group_uuid,
             &new_member_info.group_info_extensions,
@@ -1040,7 +1081,7 @@ impl MlsClient {
 
         // Counted from the tree the Welcome carries, the only word there is on
         // who is in the group, and its author's to write.
-        if group.roster().members_iter().count() > MAX_GROUP_MEMBERS {
+        if group.roster().members_iter().count() > self.profile.group_state_limits.max_members {
             return Err(MlsError::TooManyMembers);
         }
 
@@ -1128,7 +1169,7 @@ impl MlsClient {
             .map_err(|_| MlsError::InvalidMessage)?
             .ok_or(MlsError::InvalidMessage)?;
 
-        group_id::DUCKCOUNT_GROUP_IDS.check(
+        self.profile.group_ids.check(
             &context.group_id,
             Some(expected_group_uuid),
             info.extensions(),
@@ -1142,7 +1183,7 @@ impl MlsClient {
 
         let roster = tree.tree_data.roster();
 
-        if roster.members_iter().count() > MAX_GROUP_MEMBERS {
+        if roster.members_iter().count() > self.profile.group_state_limits.max_members {
             return Err(MlsError::TooManyMembers);
         }
 
@@ -1280,16 +1321,19 @@ impl MlsClient {
         Ok(pruned)
     }
 
-    /// Wires the storage adapters and the mls-rs client together.
+    /// Wires the storage adapters and the mls-rs client together, under
+    /// `profile`.
     fn assemble(
         user_uuid: String,
         store: Arc<dyn MlsStore>,
         sealing_key: SealingKey,
         signature_key_pair: SignatureKeyPair,
+        profile: &'static MlsProfile,
     ) -> Result<Self, MlsError> {
         let pins = IdentityPinStore::new(store.clone(), sealing_key.clone());
         let key_packages = SealedKeyPackageStorage::new(store.clone(), sealing_key.clone());
-        let group_states = SealedGroupStateStorage::new(store, sealing_key);
+        let group_states =
+            SealedGroupStateStorage::new(store, sealing_key, &profile.group_state_limits);
 
         let signing_identity = SigningIdentity::new(
             credential_for(&user_uuid)?,
@@ -1302,6 +1346,7 @@ impl MlsClient {
             key_packages.clone(),
             group_states.clone(),
             PinningIdentityProvider::new(pins.clone()),
+            profile.key_package_lifetime,
         );
 
         Ok(MlsClient {
@@ -1311,6 +1356,7 @@ impl MlsClient {
             pins,
             group_states,
             key_packages,
+            profile,
         })
     }
 }

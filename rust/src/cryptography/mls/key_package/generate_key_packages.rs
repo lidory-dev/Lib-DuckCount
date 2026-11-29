@@ -8,7 +8,7 @@ use crate::cryptography::mls::{MlsError, config::DuckCountMlsConfig, types::KeyP
 
 /// Largest batch of one-time key packages the DuckCount API accepts in a single
 /// publication. Larger requests are rejected outright, so the batch is clamped
-/// here rather than left to fail at the network layer.
+/// to it rather than left to fail at the network layer.
 pub const MAX_ONE_TIME_KEY_PACKAGES_PER_PUBLICATION: u32 = 100;
 
 /// Generates a bundle of key packages for publication.
@@ -30,7 +30,8 @@ pub const MAX_ONE_TIME_KEY_PACKAGES_PER_PUBLICATION: u32 = 100;
 ///
 /// * `client` - The MLS client whose identity the key packages assert.
 /// * `one_time_count` - How many one-time key packages to generate. Values
-///   above [`MAX_ONE_TIME_KEY_PACKAGES_PER_PUBLICATION`] are clamped to it.
+///   above `max_one_time` are clamped to it.
+/// * `max_one_time` - The most one-time key packages one publication holds.
 ///
 /// # Returns
 ///
@@ -44,6 +45,7 @@ pub const MAX_ONE_TIME_KEY_PACKAGES_PER_PUBLICATION: u32 = 100;
 pub fn generate_key_packages(
     client: &Client<DuckCountMlsConfig>,
     one_time_count: u32,
+    max_one_time: u32,
 ) -> Result<KeyPackageBundle, MlsError> {
     let last_resort_extensions: ExtensionList = vec![
         LastResortKeyPackageExt
@@ -56,7 +58,7 @@ pub fn generate_key_packages(
         .generate_key_package_message(last_resort_extensions, ExtensionList::default(), None)?
         .to_bytes()?;
 
-    let one_time_count = one_time_count.min(MAX_ONE_TIME_KEY_PACKAGES_PER_PUBLICATION);
+    let one_time_count = one_time_count.min(max_one_time);
 
     let one_time_key_packages = (0..one_time_count)
         .map(|_| {

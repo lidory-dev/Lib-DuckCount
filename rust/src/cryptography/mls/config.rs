@@ -494,6 +494,7 @@ pub(crate) fn with_commit_policy<T>(
 /// * `key_packages` - Storage for the secrets behind published key packages.
 /// * `group_states` - Storage for group state and retained prior epochs.
 /// * `identity_provider` - The pinning provider validating other members.
+/// * `key_package_lifetime` - How long a key package it generates stays valid.
 ///
 /// # Returns
 ///
@@ -504,6 +505,7 @@ pub fn build_client(
     key_packages: SealedKeyPackageStorage,
     group_states: SealedGroupStateStorage,
     identity_provider: PinningIdentityProvider,
+    key_package_lifetime: Duration,
 ) -> Client<DuckCountMlsConfig> {
     Client::builder()
         .key_package_repo(key_packages)
@@ -511,7 +513,7 @@ pub fn build_client(
         .crypto_provider(crypto_provider())
         .identity_provider(identity_provider)
         .mls_rules(mls_rules())
-        .key_package_lifetime(KEY_PACKAGE_LIFETIME)
+        .key_package_lifetime(key_package_lifetime)
         .signing_identity(signing_identity, signer, CIPHER_SUITE)
         .build()
 }

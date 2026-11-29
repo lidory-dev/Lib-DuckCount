@@ -9,7 +9,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::cryptography::{
     authentication::{
-        AuthenticationError, DefaultCipherSuite, login_finish_parameters, root_key_wrapping_key,
+        AuthenticationError, DUCKCOUNT_OPAQUE, DefaultCipherSuite, OpaqueProfile,
+        login_finish_parameters, root_key_wrapping_key,
     },
     encryption::{encrypt::encrypt_using_symmetric_key, encrypted_field::EncryptedField},
 };
@@ -44,6 +45,8 @@ pub(crate) struct PasswordChange {
     /// emptied together with `login_state`, so the two are either both empty or
     /// both filled.
     registration_state: Mutex<Zeroizing<Vec<u8>>>,
+    /// What `finish` finishes the login under.
+    profile: &'static OpaqueProfile,
 }
 
 /// The client's half of the first round of both handshakes.
@@ -103,10 +106,7 @@ impl PasswordChange {
     /// A fresh `PasswordChange` ready to begin both OPAQUE flows.
     #[uniffi::constructor]
     pub fn new() -> Self {
-        Self {
-            login_state: Mutex::new(Zeroizing::new(Vec::new())),
-            registration_state: Mutex::new(Zeroizing::new(Vec::new())),
-        }
+        Self::with_profile(&DUCKCOUNT_OPAQUE)
     }
 
     /// Generates the request bytes of both handshakes: a credential request for
@@ -257,7 +257,7 @@ impl PasswordChange {
                 current_password.as_bytes(),
                 CredentialResponse::deserialize(&credential_response_bytes)
                     .map_err(|_| AuthenticationError::CredentialResponseDeserializationFailed)?,
-                login_finish_parameters(),
+                login_finish_parameters(self.profile),
             )
             .map_err(|error| {
                 AuthenticationError::ClientLoginFinalizationFailed(error.to_string())
@@ -291,5 +291,18 @@ impl PasswordChange {
             registration_upload: client_registration_finish.message.serialize().to_vec(),
             encrypted_root_key,
         })
+    }
+}
+
+impl PasswordChange {
+    /// Creates a new [`PasswordChange`] with an empty internal state, finishing
+    /// its login under `profile` where [`new`](Self::new) finishes it under
+    /// DuckCount's.
+    pub fn with_profile(profile: &'static OpaqueProfile) -> Self {
+        Self {
+            login_state: Mutex::new(Zeroizing::new(Vec::new())),
+            registration_state: Mutex::new(Zeroizing::new(Vec::new())),
+            profile,
+        }
     }
 }

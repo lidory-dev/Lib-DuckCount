@@ -11,7 +11,7 @@ mod tests {
 
     use crate::cryptography::{
         authentication::{
-            AuthenticationError, DefaultCipherSuite,
+            AuthenticationError, DUCKCOUNT_OPAQUE, DefaultCipherSuite, OpaqueProfile,
             login::Login,
             password_change::{
                 PasswordChange, PasswordChangeFinishResult, PasswordChangeStartResult,
@@ -32,6 +32,11 @@ mod tests {
     /// read from the lib, so that changing the lib's alone fails every login
     /// below.
     const SERVER_CONTEXT: &[u8] = b"duckcount:opaque:v1";
+
+    /// A profile other than DuckCount's, as another product's would be.
+    const OTHER_OPAQUE: OpaqueProfile = OpaqueProfile {
+        login_context: b"test:opaque:v1",
+    };
 
     /// What the server logs in under, as `opaque_login_parameters` in
     /// DuckCount-API.
@@ -97,6 +102,34 @@ mod tests {
         password_file_bytes: &[u8],
     ) -> Result<Login, AuthenticationError> {
         try_log_in_under(server_setup, password, password_file_bytes, SERVER_CONTEXT)
+    }
+
+    /// The credential response of a server holding `context` to
+    /// `credential_request_bytes`, against the password file
+    /// `password_file_bytes`.
+    fn credential_response_under(
+        server_setup: &ServerSetup<DefaultCipherSuite>,
+        password_file_bytes: &[u8],
+        credential_request_bytes: &[u8],
+        context: &[u8],
+    ) -> Vec<u8> {
+        ServerLogin::start(
+            &mut OsRng,
+            server_setup,
+            Some(
+                ServerRegistration::<DefaultCipherSuite>::deserialize(password_file_bytes).unwrap(),
+            ),
+            CredentialRequest::deserialize(credential_request_bytes).unwrap(),
+            USERNAME.as_bytes(),
+            ServerLoginParameters {
+                context: Some(context),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .message
+        .serialize()
+        .to_vec()
     }
 
     /// [try_log_in], against a server holding `context`.
@@ -427,6 +460,88 @@ mod tests {
                 server_parameters(),
             )
             .unwrap();
+    }
+
+    /// What the uniffi constructors bind every login to: the context
+    /// DuckCount-API holds, spelled out.
+    #[test]
+    fn test_duckcount_logs_in_under_its_own_context() {
+        assert_eq!(
+            DUCKCOUNT_OPAQUE,
+            OpaqueProfile {
+                login_context: SERVER_CONTEXT,
+            }
+        );
+    }
+
+    /// A login, a re-authentication and a password change made under another
+    /// profile finish under its context and no other: against a server holding
+    /// it, and not against one holding DuckCount's.
+    #[test]
+    fn test_every_login_finishes_under_the_context_of_its_profile() {
+        let server_setup = ServerSetup::<DefaultCipherSuite>::new(&mut OsRng);
+
+        let (_, password_file) = register(&server_setup, PASSWORD);
+
+        let finishes_as_expected =
+            |result: Result<(), AuthenticationError>, finishes: bool| match result {
+                Ok(()) => finishes,
+                Err(AuthenticationError::ClientLoginFinalizationFailed(_)) => !finishes,
+                Err(_) => false,
+            };
+
+        for (context, finishes) in [(OTHER_OPAQUE.login_context, true), (SERVER_CONTEXT, false)] {
+            let login = Login::with_profile(&OTHER_OPAQUE);
+            let request = login.start(PASSWORD).unwrap();
+            let response =
+                credential_response_under(&server_setup, &password_file, &request, context);
+
+            assert!(finishes_as_expected(
+                login.finish(&response, PASSWORD).map(|_| ()),
+                finishes
+            ));
+
+            let reauth = ReAuth::with_profile(&OTHER_OPAQUE);
+            let request = reauth.start(PASSWORD).unwrap();
+            let response =
+                credential_response_under(&server_setup, &password_file, &request, context);
+
+            assert!(finishes_as_expected(
+                reauth.finish(&response, PASSWORD).map(|_| ()),
+                finishes
+            ));
+
+            let password_change = PasswordChange::with_profile(&OTHER_OPAQUE);
+            let start_result = password_change.start(PASSWORD, NEW_PASSWORD).unwrap();
+            let credential_response = credential_response_under(
+                &server_setup,
+                &password_file,
+                &start_result.credential_request,
+                context,
+            );
+            let registration_response = ServerRegistration::<DefaultCipherSuite>::start(
+                &server_setup,
+                RegistrationRequest::deserialize(&start_result.registration_request).unwrap(),
+                USERNAME.as_bytes(),
+            )
+            .unwrap()
+            .message
+            .serialize()
+            .to_vec();
+
+            assert!(finishes_as_expected(
+                password_change
+                    .finish(
+                        credential_response,
+                        registration_response,
+                        PASSWORD,
+                        NEW_PASSWORD,
+                        vec![0; 32],
+                    )
+                    .map(|_| ()),
+                finishes
+            ));
+        }
     }
 
     /// The point of a password change: the user keeps the root key they have,

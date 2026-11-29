@@ -6,7 +6,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::cryptography::{
     authentication::{
-        AuthenticationError, DefaultCipherSuite, login_finish_parameters, root_key_wrapping_key,
+        AuthenticationError, DUCKCOUNT_OPAQUE, DefaultCipherSuite, OpaqueProfile,
+        login_finish_parameters, root_key_wrapping_key,
     },
     encryption::{decrypt::decrypt_using_symmetric_key, encrypted_field::EncryptedField},
 };
@@ -26,6 +27,8 @@ pub(crate) struct Login {
     /// `unseal_root_key`. Empty until `finish` has been called successfully,
     /// and zeroized again once the root key has been unsealed.
     export_key: Mutex<Zeroizing<Vec<u8>>>,
+    /// What `finish` finishes the login under.
+    profile: &'static OpaqueProfile,
 }
 
 #[derive(uniffi::Record)]
@@ -46,10 +49,7 @@ impl Login {
     /// A fresh `Login` ready to begin the OPAQUE login flow.
     #[uniffi::constructor]
     pub fn new() -> Self {
-        Self {
-            state: Mutex::new(Zeroizing::new(Vec::new())),
-            export_key: Mutex::new(Zeroizing::new(Vec::new())),
-        }
+        Self::with_profile(&DUCKCOUNT_OPAQUE)
     }
 
     /// Generates the credential request bytes using the provided password.
@@ -131,7 +131,7 @@ impl Login {
                 password.as_bytes(),
                 CredentialResponse::deserialize(credential_response_bytes)
                     .map_err(|_| AuthenticationError::CredentialResponseDeserializationFailed)?,
-                login_finish_parameters(),
+                login_finish_parameters(self.profile),
             )
             .map_err(|error| {
                 AuthenticationError::ClientLoginFinalizationFailed(error.to_string())
@@ -195,5 +195,17 @@ impl Login {
         export_key.zeroize();
 
         Ok(root_key)
+    }
+}
+
+impl Login {
+    /// Creates a new [`Login`] with an empty internal state, finishing under
+    /// `profile` where [`new`](Self::new) finishes under DuckCount's.
+    pub fn with_profile(profile: &'static OpaqueProfile) -> Self {
+        Self {
+            state: Mutex::new(Zeroizing::new(Vec::new())),
+            export_key: Mutex::new(Zeroizing::new(Vec::new())),
+            profile,
+        }
     }
 }
