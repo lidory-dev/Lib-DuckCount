@@ -77,6 +77,15 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+use lidory_crypto_core::mls::{
+    commit_rule::CommitRule,
+    identity::credential::user_uuid_from,
+    invitation::{pin_invitees, shared_welcome, validate_invitees},
+    storage::identity_pin::IdentityPinStore,
+    types::{
+        AddMembersOutput, ApplicationMessage, InviteeKeyPackage, MemberInfo, ProcessedMessage,
+    },
+};
 use lidory_crypto_core::signatures::{error::MlsError, fingerprint::fingerprint};
 use mls_rs::group::proposal::Proposal;
 use mls_rs::group::{
@@ -89,18 +98,10 @@ use mls_rs_core::crypto::SignaturePublicKey;
 use crate::cryptography::mls::MAX_GROUP_MEMBERS;
 use crate::cryptography::mls::{
     MlsProfile,
-    commit_rule::CommitRule,
     config::{DuckCountMlsConfig, with_commit_rule},
-    identity::credential::user_uuid_from,
-    invitation::{pin_invitees, shared_welcome, validate_invitees, welcome_payload_extensions},
-    storage::{
-        group_state::{Allowance, with_allowance},
-        identity_pin::IdentityPinStore,
-    },
-    types::{
-        AddMembersOutput, ApplicationMessage, CommitPolicy, InviteeKeyPackage, MemberInfo,
-        ProcessedMessage,
-    },
+    invitation::welcome_payload_extensions,
+    storage::group_state::{Allowance, with_allowance},
+    types::CommitPolicy,
 };
 
 /// A group this user belongs to.
@@ -463,7 +464,7 @@ impl MlsGroup {
     ///   group may store.
     /// * `MlsError::UnusableKeyPackages` - Naming every invitee whose key
     ///   package cannot be used, see
-    ///   [`validate_invitees`](crate::cryptography::mls::invitation::validate_invitees).
+    ///   [`validate_invitees`](lidory_crypto_core::mls::invitation::validate_invitees).
     ///   Nothing is built.
     /// * `MlsError::IdentityKeyMismatch` - If an invitee's signature key differs
     ///   from the one pinned for them.
@@ -995,7 +996,7 @@ impl MlsGroup {
     ///
     /// * `MlsError::ProtocolFailed` - If `group_info_extensions` holds one of
     ///   the type a group's nonce travels in, see
-    ///   [`GroupIdScheme::check_group_info_extensions`](crate::cryptography::mls::group_id::GroupIdScheme::check_group_info_extensions).
+    ///   [`GroupIdScheme::check_group_info_extensions`](lidory_crypto_core::mls::group_id::GroupIdScheme::check_group_info_extensions).
     ///   Nothing is built.
     pub fn add_members_with_extensions(
         &self,

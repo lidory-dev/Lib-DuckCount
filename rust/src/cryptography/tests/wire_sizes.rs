@@ -16,6 +16,8 @@ mod tests {
 
     use base64::Engine;
     use base64::prelude::BASE64_STANDARD;
+    use lidory_crypto_core::mls::storage::{MlsNamespace, MlsStore, MlsStoreError};
+    use lidory_crypto_core::mls::types::InviteeKeyPackage;
     use lidory_crypto_core::signatures::suite::{CIPHER_SUITE, crypto_provider};
     use mls_rs::identity::SigningIdentity;
     use mls_rs::identity::basic::{BasicCredential, BasicIdentityProvider};
@@ -27,8 +29,6 @@ mod tests {
     use crate::cryptography::mls::client::MlsClient;
     use crate::cryptography::mls::config::mls_rules;
     use crate::cryptography::mls::storage::group_state::with_limits_outside_tests;
-    use crate::cryptography::mls::storage::{MlsNamespace, MlsStore, MlsStoreError};
-    use crate::cryptography::mls::types::InviteeKeyPackage;
 
     // The DuckCount API's caps, each the most characters the field may hold as
     // it sits in the request's JSON, Base64 or the envelope's own JSON. They

@@ -47,16 +47,16 @@
 //! every leaf in the tree names a member the creator added, and holds the key
 //! the creator seated them with.
 
+use lidory_crypto_core::mls::{
+    identity::credential::user_uuid_from, storage::identity_pin::IdentityPinStore,
+};
 use lidory_crypto_core::signatures::error::MlsError;
 use mls_rs::ExtensionList;
 use mls_rs::identity::{CredentialType, SigningIdentity};
 use mls_rs::time::MlsTime;
 use mls_rs_core::identity::{IdentityProvider, MemberValidationContext};
 
-use crate::cryptography::mls::{
-    config::check_member_committer_leaf, identity::credential::user_uuid_from,
-    storage::identity_pin::IdentityPinStore,
-};
+use crate::cryptography::mls::config::check_member_committer_leaf;
 
 /// Identity provider that accepts basic credentials holding a user UUID, and
 /// rejects any signature key differing from the one pinned for that UUID.

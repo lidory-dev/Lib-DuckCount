@@ -9,6 +9,15 @@ mod tests {
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
     use argon2::{Algorithm, Argon2, Params, Version};
     use lidory_crypto_core::hashing::group_id;
+    use lidory_crypto_core::mls::commit_rule::{
+        CommitRule, Member, MemberCommitVerdict, ProposalBundle, Roster,
+    };
+    use lidory_crypto_core::mls::group_id::GroupIdScheme;
+    use lidory_crypto_core::mls::storage::sealed_record::SealingKey;
+    use lidory_crypto_core::mls::storage::{MlsNamespace, MlsStore, MlsStoreError};
+    use lidory_crypto_core::mls::types::{
+        GroupRejoin, InviteeKeyPackage, ProcessedMessage, VouchedMember,
+    };
     use lidory_crypto_core::signatures::error::MlsError;
     use lidory_crypto_core::signatures::fingerprint::{fingerprint, safety_number};
     use lidory_crypto_core::signatures::sign_content::{self, labelled, verify_labelled};
@@ -38,18 +47,13 @@ mod tests {
     use zeroize::Zeroizing;
 
     use crate::cryptography::mls::client::MlsClient;
-    use crate::cryptography::mls::commit_rule::{
-        CommitRule, Member, MemberCommitVerdict, ProposalBundle, Roster,
-    };
     use crate::cryptography::mls::config::mls_rules;
     use crate::cryptography::mls::group::MlsGroup;
     use crate::cryptography::mls::group_expense::{
         self, GroupExpenseBeneficiary, GroupExpenseDeletion, GroupExpenseVersion,
         verify_group_expense, verify_group_expense_deletion,
     };
-    use crate::cryptography::mls::group_id::{
-        CHANNEL_NONCE_EXTENSION, DUCKCOUNT_GROUP_IDS, GroupIdScheme,
-    };
+    use crate::cryptography::mls::group_id::{CHANNEL_NONCE_EXTENSION, DUCKCOUNT_GROUP_IDS};
     use crate::cryptography::mls::group_information::{
         self, GroupInformation, verify_group_information,
     };
@@ -64,11 +68,7 @@ mod tests {
     use crate::cryptography::mls::storage::group_state::{
         GroupStateLimits, with_limits_outside_tests,
     };
-    use crate::cryptography::mls::storage::sealed_record::SealingKey;
-    use crate::cryptography::mls::storage::{MlsNamespace, MlsStore, MlsStoreError};
-    use crate::cryptography::mls::types::{
-        CommitPolicy, GroupRejoin, InviteeKeyPackage, ProcessedMessage, VouchedMember,
-    };
+    use crate::cryptography::mls::types::CommitPolicy;
     use crate::cryptography::mls::{
         DUCKCOUNT_MLS, MAX_GROUP_MEMBERS, MlsProfile, max_group_members,
     };

@@ -37,12 +37,8 @@
 //! through. Which Welcome to such a group a joiner takes is the host's to
 //! decide, see [`MlsClient::join_group`](crate::cryptography::mls::client::MlsClient::join_group).
 
-use lidory_crypto_core::hashing::group_id::{nonce_group_id, server_group_id};
-use lidory_crypto_core::signatures::error::MlsError;
+use lidory_crypto_core::mls::group_id::GroupIdScheme;
 use mls_rs::extension::ExtensionType;
-use mls_rs::{Extension, ExtensionList};
-use rand::RngCore;
-use rand::rngs::OsRng;
 
 /// Domain separator of the id of a group the DuckCount API holds.
 ///
@@ -76,99 +72,3 @@ pub const DUCKCOUNT_GROUP_IDS: GroupIdScheme = GroupIdScheme {
     nonce_extension: CHANNEL_NONCE_EXTENSION,
     nonce_length: CHANNEL_NONCE_LENGTH,
 };
-
-/// How a product derives the MLS ids of its groups: from the UUID its server
-/// holds a group under, or, for a group the server holds none for, from a
-/// nonce its creator draws, which the Welcome's GroupInfo carries to joiners.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GroupIdScheme {
-    /// Domain separator of the id of a group the server holds.
-    pub server_domain: &'static [u8],
-    /// Domain separator of the id of a group derived from a nonce, differing
-    /// from `server_domain` before either ends.
-    pub nonce_domain: &'static [u8],
-    /// The GroupInfo extension a Welcome carries the nonce in.
-    pub nonce_extension: ExtensionType,
-    /// Length of the nonce a new group's id is derived from, in bytes.
-    pub nonce_length: usize,
-}
-
-impl GroupIdScheme {
-    /// The id of the group the server holds under `group_uuid`, in
-    /// canonical hyphenated lowercase form, as the server writes it.
-    pub fn server_group_id(&self, group_uuid: &str) -> Vec<u8> {
-        server_group_id(self.server_domain, group_uuid)
-    }
-
-    /// The id of the group whose creator drew `nonce`.
-    pub fn nonce_group_id(&self, nonce: &[u8]) -> Vec<u8> {
-        nonce_group_id(self.nonce_domain, nonce)
-    }
-
-    /// The id of a new group, the one the server is to hold under
-    /// `group_uuid`, or one derived from a nonce drawn now when there is
-    /// none, and the GroupInfo extensions its Welcome needs for a joiner to
-    /// check it.
-    pub fn new_mls_group_id(&self, group_uuid: Option<&str>) -> (Vec<u8>, ExtensionList) {
-        match group_uuid {
-            Some(group_uuid) => (self.server_group_id(group_uuid), ExtensionList::default()),
-            None => {
-                let mut nonce = vec![0u8; self.nonce_length];
-                OsRng.fill_bytes(&mut nonce);
-
-                let group_id = self.nonce_group_id(&nonce);
-                let extensions = [Extension::new(self.nonce_extension, nonce)]
-                    .into_iter()
-                    .collect();
-
-                (group_id, extensions)
-            }
-        }
-    }
-
-    /// Checks that `group_id`, the id of the group a Welcome is for, is the
-    /// one derived for the group the host expects it to be: the group the
-    /// server holds under `expected_group_uuid`, or, with none, one derived
-    /// from the nonce the Welcome's GroupInfo `extensions` carry.
-    ///
-    /// # Errors
-    ///
-    /// * `MlsError::UnexpectedGroupId` - If it is not.
-    pub fn check(
-        &self,
-        group_id: &[u8],
-        expected_group_uuid: Option<&str>,
-        extensions: &ExtensionList,
-    ) -> Result<(), MlsError> {
-        let expected = match expected_group_uuid {
-            Some(group_uuid) => self.server_group_id(group_uuid),
-            None => match extensions.get(self.nonce_extension) {
-                Some(nonce) => self.nonce_group_id(&nonce.extension_data),
-                None => return Err(MlsError::UnexpectedGroupId),
-            },
-        };
-
-        if group_id != expected.as_slice() {
-            return Err(MlsError::UnexpectedGroupId);
-        }
-
-        Ok(())
-    }
-
-    /// Refuses the GroupInfo `extensions` a product hands the members a
-    /// Welcome adds if one is of the type the nonce travels in: set after the
-    /// nonce, it would replace it, and a joiner would read it as the nonce.
-    ///
-    /// # Errors
-    ///
-    /// * `MlsError::ProtocolFailed` - If one is.
-    pub fn check_group_info_extensions(&self, extensions: &ExtensionList) -> Result<(), MlsError> {
-        if extensions.has_extension(self.nonce_extension) {
-            return Err(MlsError::ProtocolFailed(
-                "A GroupInfo extension cannot be of the group id nonce's type.".to_string(),
-            ));
-        }
-
-        Ok(())
-    }
-}

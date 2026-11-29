@@ -30,7 +30,6 @@
 
 pub mod client;
 mod commit_policy;
-pub mod commit_rule;
 pub mod config;
 pub mod group;
 pub mod group_expense;
@@ -45,12 +44,13 @@ pub mod types;
 
 use std::time::Duration;
 
+use lidory_crypto_core::mls::group_id::GroupIdScheme;
 #[cfg(doc)]
 use lidory_crypto_core::signatures::suite::CIPHER_SUITE;
 
 use crate::cryptography::mls::{
     config::{KEY_PACKAGE_LIFETIME, KEY_PACKAGE_RETENTION_AFTER_EXPIRY},
-    group_id::{DUCKCOUNT_GROUP_IDS, GroupIdScheme},
+    group_id::DUCKCOUNT_GROUP_IDS,
     identity::fingerprint::FINGERPRINT_DOMAIN,
     key_package::generate_key_packages::MAX_ONE_TIME_KEY_PACKAGES_PER_PUBLICATION,
     storage::group_state::{

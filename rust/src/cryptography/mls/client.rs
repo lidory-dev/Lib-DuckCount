@@ -2,6 +2,21 @@
 
 use std::sync::{Arc, Mutex};
 
+use lidory_crypto_core::mls::{
+    identity::{
+        credential::{credential_for, user_uuid_from},
+        signature_key::{self, SignatureKeyPair},
+    },
+    invitation::{pin_invitees, shared_welcome, validate_invitees},
+    storage::{
+        MlsStore, identity_pin::IdentityPinStore, key_package::SealedKeyPackageStorage,
+        sealed_record::SealingKey,
+    },
+    types::{
+        GroupCreation, GroupRejoin, InviteeKeyPackage, KeyPackageBundle, VouchedMember,
+        WelcomeContents,
+    },
+};
 use lidory_crypto_core::signatures::{error::MlsError, fingerprint::safety_number, sign_content};
 use mls_rs::extension::ExtensionType;
 use mls_rs::extension::built_in::RatchetTreeExt;
@@ -17,25 +32,12 @@ use crate::cryptography::mls::{
     group::{MlsGroup, expected_peers, peers, pin_peers, store},
     group_expense::{self, GroupExpenseDeletion, GroupExpenseVersion},
     group_information::{self, GroupInformation},
-    identity::{
-        credential::{credential_for, user_uuid_from},
-        pinning_provider::PinningIdentityProvider,
-        signature_key::{self, SignatureKeyPair},
-    },
-    invitation::{
-        pin_invitees, shared_welcome, validate_invitees, welcome_payload,
-        welcome_payload_extensions,
-    },
+    identity::pinning_provider::PinningIdentityProvider,
+    invitation::{welcome_payload, welcome_payload_extensions},
     key_package::generate_key_packages::generate_key_packages,
     one_time_expense::{self, OneTimeExpenseManifest, OneTimeExpenseSettledMark},
-    storage::{
-        MlsStore, group_state::SealedGroupStateStorage, identity_pin::IdentityPinStore,
-        key_package::SealedKeyPackageStorage, sealed_record::SealingKey,
-    },
-    types::{
-        GroupCreation, GroupRejoin, InviteeKeyPackage, KeyPackageBundle, VouchedMember,
-        WelcomeContents, WelcomeInspection,
-    },
+    storage::group_state::SealedGroupStateStorage,
+    types::WelcomeInspection,
 };
 #[cfg(doc)]
 use crate::cryptography::mls::{MAX_GROUP_MEMBERS, group_id};
@@ -1009,7 +1011,7 @@ impl MlsClient {
     ///
     /// * `MlsError::ProtocolFailed` - If `group_info_extensions` holds one of
     ///   the type a group's nonce travels in, see
-    ///   [`GroupIdScheme::check_group_info_extensions`](crate::cryptography::mls::group_id::GroupIdScheme::check_group_info_extensions).
+    ///   [`GroupIdScheme::check_group_info_extensions`](lidory_crypto_core::mls::group_id::GroupIdScheme::check_group_info_extensions).
     ///   Nothing is done.
     pub fn create_group_with_extensions(
         &self,

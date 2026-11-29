@@ -11,6 +11,11 @@
 use std::cell::RefCell;
 use std::time::Duration;
 
+use lidory_crypto_core::mls::{
+    commit_rule::{CommitRule, MemberCommitVerdict},
+    identity::credential::user_uuid_from,
+    storage::key_package::SealedKeyPackageStorage,
+};
 use lidory_crypto_core::signatures::error::MlsError;
 use lidory_crypto_core::signatures::suite::{CIPHER_SUITE, crypto_provider};
 use mls_rs::client_builder::{
@@ -27,9 +32,8 @@ use mls_rs_core::crypto::{SignaturePublicKey, SignatureSecretKey};
 use mls_rs_crypto_awslc::AwsLcCryptoProvider;
 
 use crate::cryptography::mls::{
-    commit_rule::{CommitRule, MemberCommitVerdict},
-    identity::{credential::user_uuid_from, pinning_provider::PinningIdentityProvider},
-    storage::{group_state::SealedGroupStateStorage, key_package::SealedKeyPackageStorage},
+    identity::pinning_provider::PinningIdentityProvider,
+    storage::group_state::SealedGroupStateStorage,
 };
 
 /// How long a generated key package stays valid.
