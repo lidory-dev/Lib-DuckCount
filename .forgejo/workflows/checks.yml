@@ -1,0 +1,50 @@
+name: Checks
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: docker
+    container:
+      image: node:22-bookworm
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      # The bindgen feature of aws-lc-sys, which Cargo.toml turns on, needs
+      # libclang and builds aws-lc with CMake.
+      - name: Install CMake and libclang
+        run: apt-get update && apt-get install -y cmake libclang-dev
+      - name: Install rustup
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install the toolchain rust-toolchain.toml pins
+        run: rustup toolchain install
+      - name: Format
+        run: cargo fmt --check
+      # These lint kinds predate CI: they are allowed so that it starts clean,
+      # and any other kind fails it.
+      - name: Clippy
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings \
+            -A clippy::clone_on_copy \
+            -A clippy::cmp_owned \
+            -A clippy::needless_borrow \
+            -A clippy::ptr_arg \
+            -A clippy::type_complexity
+      # Likewise for the two rustdoc lint kinds of the existing warnings.
+      - name: Docs
+        env:
+          RUSTDOCFLAGS: >-
+            -D warnings
+            -A rustdoc::broken_intra_doc_links
+            -A rustdoc::private_intra_doc_links
+        run: cargo doc --locked --no-deps
+      - name: Tests
+        run: cargo test --locked
