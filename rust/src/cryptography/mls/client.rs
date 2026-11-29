@@ -14,11 +14,11 @@ use crate::cryptography::mls::{
     config::{DuckCountMlsConfig, KEY_PACKAGE_RETENTION_AFTER_EXPIRY, build_client},
     group::{MlsGroup, expected_peers, peers, pin_peers, store},
     group_expense::{self, GroupExpenseDeletion, GroupExpenseVersion},
-    group_id::{self, new_mls_group_id, server_group_id},
+    group_id,
     group_information::{self, GroupInformation},
     identity::{
         credential::{credential_for, user_uuid_from},
-        fingerprint::safety_number,
+        fingerprint::{FINGERPRINT_DOMAIN, safety_number},
         pinning_provider::PinningIdentityProvider,
         signature_key::{self, SignatureKeyPair},
     },
@@ -416,7 +416,8 @@ impl MlsClient {
 
         let client = self.client.lock().map_err(|_| MlsError::LockPoisoned)?;
 
-        let (group_id, mut group_info_extensions) = new_mls_group_id(group_uuid.as_deref());
+        let (group_id, mut group_info_extensions) =
+            group_id::DUCKCOUNT_GROUP_IDS.new_mls_group_id(group_uuid.as_deref());
 
         let mut group = client.create_group_with_id(
             group_id.clone(),
@@ -802,7 +803,7 @@ impl MlsClient {
             &vouched_members,
         )?;
 
-        let group_id = server_group_id(&expected_group_uuid);
+        let group_id = group_id::DUCKCOUNT_GROUP_IDS.server_group_id(&expected_group_uuid);
 
         self.delete_held_group(&client, &group_id)?;
         self.group_states.delete_epochs(&group_id)?;
@@ -911,6 +912,7 @@ impl MlsClient {
             .pinned_key(&peer_user_uuid)?
             .map(|peer_signature_key| {
                 safety_number(
+                    FINGERPRINT_DOMAIN,
                     &self.user_uuid,
                     self.signature_key_pair.public.as_ref(),
                     &peer_user_uuid,
@@ -1030,7 +1032,7 @@ impl MlsClient {
         // the group the host expects keeps them from giving a channel or a
         // contact request the id of a group the API holds, or a Welcome to one
         // group the id of another, or making it as large as they like.
-        group_id::check(
+        group_id::DUCKCOUNT_GROUP_IDS.check(
             group.group_id(),
             expected_group_uuid,
             &new_member_info.group_info_extensions,
@@ -1126,7 +1128,7 @@ impl MlsClient {
             .map_err(|_| MlsError::InvalidMessage)?
             .ok_or(MlsError::InvalidMessage)?;
 
-        group_id::check(
+        group_id::DUCKCOUNT_GROUP_IDS.check(
             &context.group_id,
             Some(expected_group_uuid),
             info.extensions(),

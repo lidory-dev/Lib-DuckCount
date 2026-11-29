@@ -1,6 +1,8 @@
 use thiserror::Error;
 
-use crate::cryptography::hashing::hash_with_domain;
+use crate::cryptography::hashing::username::{
+    self, UsernameRules, UsernameViolation, hash_username,
+};
 
 /// Maximum number of characters allowed in a username.
 const USERNAME_MAXIMUM_LENGTH: usize = 32;
@@ -28,6 +30,13 @@ pub const DISCOVERY_USERNAME_DOMAIN: &str = "duckcount:discovery-username:v1:";
 /// double as a credential identifier.
 pub const LOGIN_USERNAME_DOMAIN: &str = "duckcount:login-username:v1:";
 
+/// The rules a DuckCount username is checked against: at most
+/// `USERNAME_MAXIMUM_LENGTH` characters, starting with a letter.
+pub const DUCKCOUNT_USERNAMES: UsernameRules = UsernameRules {
+    maximum_length: USERNAME_MAXIMUM_LENGTH,
+    must_start_with_letter: true,
+};
+
 /// Represents possible errors that can occur when handling a username.
 #[derive(Error, Debug, PartialEq, uniffi::Error)]
 pub enum UsernameError {
@@ -45,13 +54,20 @@ pub enum UsernameError {
     InvalidCharacter,
 }
 
+impl From<UsernameViolation> for UsernameError {
+    fn from(violation: UsernameViolation) -> Self {
+        match violation {
+            UsernameViolation::Empty => UsernameError::Empty,
+            UsernameViolation::TooLong => UsernameError::TooLong,
+            UsernameViolation::MustStartWithLetter => UsernameError::MustStartWithLetter,
+            UsernameViolation::InvalidCharacter => UsernameError::InvalidCharacter,
+        }
+    }
+}
+
 #[uniffi::export]
 pub fn normalize_username(username: &str) -> String {
-    username
-        .to_lowercase()
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .collect()
+    username::normalize_username(username)
 }
 
 /// Validates a username and returns its normalized form.
@@ -88,29 +104,7 @@ pub fn normalize_username(username: &str) -> String {
 /// ```
 #[uniffi::export]
 pub fn validate_username(username: &str) -> Result<(), UsernameError> {
-    // Checked on what was typed: normalizing drops every character that is not an
-    // ASCII letter or digit, and "@" or "é" alone is not empty but invalid.
-    if username.trim().is_empty() {
-        return Err(UsernameError::Empty);
-    }
-
-    let normalized_username = normalize_username(username);
-
-    if normalized_username.len() > USERNAME_MAXIMUM_LENGTH {
-        return Err(UsernameError::TooLong);
-    }
-
-    if username != normalized_username {
-        return Err(UsernameError::InvalidCharacter);
-    }
-
-    let first_character = username.chars().next().ok_or(UsernameError::Empty)?;
-
-    if !first_character.is_ascii_alphabetic() {
-        return Err(UsernameError::MustStartWithLetter);
-    }
-
-    Ok(())
+    username::validate_username(username, &DUCKCOUNT_USERNAMES).map_err(UsernameError::from)
 }
 
 /// Hashes a username into the digest the server stores as a discovery username.
@@ -145,14 +139,8 @@ pub fn validate_username(username: &str) -> Result<(), UsernameError> {
 /// ```
 #[uniffi::export]
 pub fn hash_discovery_username(username: &str) -> Result<String, UsernameError> {
-    let normalized_username = normalize_username(username);
-
-    validate_username(&normalized_username)?;
-
-    Ok(hash_with_domain(
-        DISCOVERY_USERNAME_DOMAIN,
-        normalized_username.as_bytes(),
-    ))
+    hash_username(DISCOVERY_USERNAME_DOMAIN, username, &DUCKCOUNT_USERNAMES)
+        .map_err(UsernameError::from)
 }
 
 /// Hashes the OPAQUE login username into the digest the server knows the account by.
@@ -182,12 +170,6 @@ pub fn hash_discovery_username(username: &str) -> Result<String, UsernameError> 
 /// ```
 #[uniffi::export]
 pub fn hash_login_username(username: &str) -> Result<String, UsernameError> {
-    let normalized_username = normalize_username(username);
-
-    validate_username(&normalized_username)?;
-
-    Ok(hash_with_domain(
-        LOGIN_USERNAME_DOMAIN,
-        normalized_username.as_bytes(),
-    ))
+    hash_username(LOGIN_USERNAME_DOMAIN, username, &DUCKCOUNT_USERNAMES)
+        .map_err(UsernameError::from)
 }

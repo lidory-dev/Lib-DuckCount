@@ -21,9 +21,9 @@
 
 use sha3::{Digest, Sha3_256};
 
-/// Domain separator, so a fingerprint can never collide with any other hash
-/// this crate computes over the same bytes.
-const DOMAIN: &[u8] = b"DuckCount MLS identity fingerprint v1";
+/// DuckCount's domain separator of a fingerprint, so a fingerprint can never
+/// collide with any other hash this crate computes over the same bytes.
+pub const FINGERPRINT_DOMAIN: &[u8] = b"DuckCount MLS identity fingerprint v1";
 
 /// Number of five-digit groups in a fingerprint.
 const GROUP_COUNT: usize = 6;
@@ -46,16 +46,18 @@ const BYTES_PER_GROUP: usize = 5;
 ///
 /// # Arguments
 ///
+/// * `domain` - The domain separator hashed ahead of the identity, so that
+///   the digits match no other hash over the same bytes.
 /// * `user_uuid` - The user's UUID, in canonical hyphenated lowercase form.
 /// * `signature_key` - The signature public key bound to them.
 ///
 /// # Returns
 ///
 /// * `String` - The fingerprint, for example `12345 67890 09876 54321 13579 24680`.
-pub fn fingerprint(user_uuid: &str, signature_key: &[u8]) -> String {
+pub fn fingerprint(domain: &[u8], user_uuid: &str, signature_key: &[u8]) -> String {
     let mut hasher = Sha3_256::new();
 
-    hasher.update(DOMAIN);
+    hasher.update(domain);
     update_length_prefixed(&mut hasher, user_uuid.as_bytes());
     update_length_prefixed(&mut hasher, signature_key);
 
@@ -88,6 +90,8 @@ pub fn fingerprint(user_uuid: &str, signature_key: &[u8]) -> String {
 ///
 /// # Arguments
 ///
+/// * `domain` - The domain separator both fingerprints are hashed under, see
+///   [`fingerprint`].
 /// * `user_uuid` - One user's UUID, in canonical hyphenated lowercase form.
 /// * `signature_key` - Their signature public key.
 /// * `peer_user_uuid` - The other user's UUID, in the same form.
@@ -101,26 +105,31 @@ pub fn fingerprint(user_uuid: &str, signature_key: &[u8]) -> String {
 /// # Example
 ///
 /// ```rust
-/// # use lib_duckcount::cryptography::mls::identity::fingerprint::safety_number;
+/// # use lib_duckcount::cryptography::mls::identity::fingerprint::{
+/// #     FINGERPRINT_DOMAIN, safety_number,
+/// # };
 ///
 /// let alice = "0bc71677-dd22-4c60-a0ad-81c2ecbff650";
 /// let bob = "8a813c98-58dd-4a90-9dbc-602cb7f3de48";
 ///
-/// let on_alices_device = safety_number(alice, b"alice's key", bob, b"bob's key");
-/// let on_bobs_device = safety_number(bob, b"bob's key", alice, b"alice's key");
+/// let on_alices_device =
+///     safety_number(FINGERPRINT_DOMAIN, alice, b"alice's key", bob, b"bob's key");
+/// let on_bobs_device =
+///     safety_number(FINGERPRINT_DOMAIN, bob, b"bob's key", alice, b"alice's key");
 ///
 /// // Twelve groups of five digits, the same on both devices.
 /// assert_eq!(on_alices_device.len(), 71);
 /// assert_eq!(on_alices_device, on_bobs_device);
 /// ```
 pub fn safety_number(
+    domain: &[u8],
     user_uuid: &str,
     signature_key: &[u8],
     peer_user_uuid: &str,
     peer_signature_key: &[u8],
 ) -> String {
-    let own = fingerprint(user_uuid, signature_key);
-    let peer = fingerprint(peer_user_uuid, peer_signature_key);
+    let own = fingerprint(domain, user_uuid, signature_key);
+    let peer = fingerprint(domain, peer_user_uuid, peer_signature_key);
 
     // `str` orders by bytes.
     if user_uuid <= peer_user_uuid {

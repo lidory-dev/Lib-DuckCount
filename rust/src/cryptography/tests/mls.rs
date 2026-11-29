@@ -30,6 +30,7 @@ mod tests {
     use uuid::Uuid;
     use zeroize::Zeroizing;
 
+    use crate::cryptography::hashing::group_id;
     use crate::cryptography::mls::client::MlsClient;
     use crate::cryptography::mls::config::{
         KEY_PACKAGE_LIFETIME, KEY_PACKAGE_RETENTION_AFTER_EXPIRY, mls_rules,
@@ -39,13 +40,11 @@ mod tests {
         self, GroupExpenseBeneficiary, GroupExpenseDeletion, GroupExpenseVersion,
         verify_group_expense, verify_group_expense_deletion,
     };
-    use crate::cryptography::mls::group_id::{
-        CHANNEL_NONCE_EXTENSION, channel_group_id, new_mls_group_id, server_group_id,
-    };
+    use crate::cryptography::mls::group_id::{CHANNEL_NONCE_EXTENSION, DUCKCOUNT_GROUP_IDS};
     use crate::cryptography::mls::group_information::{
         self, GroupInformation, verify_group_information,
     };
-    use crate::cryptography::mls::identity::fingerprint::safety_number;
+    use crate::cryptography::mls::identity::fingerprint::{FINGERPRINT_DOMAIN, safety_number};
     use crate::cryptography::mls::invitation::{
         WELCOME_PAYLOAD_EXTENSION, welcome_payload_extensions,
     };
@@ -2602,14 +2601,25 @@ mod tests {
     /// every group stored so far under an id nothing derives any more.
     #[test]
     fn test_group_ids_are_derived_as_known() {
+        let group_uuid = "01234567-89ab-4cde-8f01-23456789abcd";
+        let nonce = (0u8..32).collect::<Vec<_>>();
+
         assert_eq!(
-            to_hex(&server_group_id("01234567-89ab-4cde-8f01-23456789abcd")),
+            to_hex(&DUCKCOUNT_GROUP_IDS.server_group_id(group_uuid)),
             "20c344e856c124b70a039fcf7fe0ab1ad8c0056af8b1df0ce42dbe1869cedf64"
+        );
+        assert_eq!(
+            to_hex(&DUCKCOUNT_GROUP_IDS.nonce_group_id(&nonce)),
+            "5583c4314d269c78b4ef396854e32fca0bc61ed4716e93667ba462aa16cf5a34"
         );
 
         assert_eq!(
-            to_hex(&channel_group_id(&(0u8..32).collect::<Vec<_>>())),
-            "5583c4314d269c78b4ef396854e32fca0bc61ed4716e93667ba462aa16cf5a34"
+            DUCKCOUNT_GROUP_IDS.server_group_id(group_uuid),
+            group_id::server_group_id(b"DuckCount MLS group id v1", group_uuid)
+        );
+        assert_eq!(
+            DUCKCOUNT_GROUP_IDS.nonce_group_id(&nonce),
+            group_id::nonce_group_id(b"DuckCount MLS channel id v1", &nonce)
         );
     }
 
@@ -2618,6 +2628,10 @@ mod tests {
     #[test]
     fn test_a_welcome_s_extensions_are_of_known_types() {
         assert_eq!(CHANNEL_NONCE_EXTENSION, ExtensionType::new(0xF0DD));
+        assert_eq!(
+            DUCKCOUNT_GROUP_IDS.nonce_extension,
+            ExtensionType::new(0xF0DD)
+        );
         assert_eq!(WELCOME_PAYLOAD_EXTENSION, ExtensionType::new(0xF0DC));
 
         assert_eq!(
@@ -2631,12 +2645,12 @@ mod tests {
     fn test_a_new_group_s_id_is_derived_from_its_uuid_or_from_the_nonce_its_welcome_carries() {
         let group_uuid = new_group_uuid();
 
-        let (group_id, extensions) = new_mls_group_id(Some(&group_uuid));
+        let (group_id, extensions) = DUCKCOUNT_GROUP_IDS.new_mls_group_id(Some(&group_uuid));
 
-        assert_eq!(group_id, server_group_id(&group_uuid));
+        assert_eq!(group_id, DUCKCOUNT_GROUP_IDS.server_group_id(&group_uuid));
         assert!(extensions.is_empty());
 
-        let (group_id, extensions) = new_mls_group_id(None);
+        let (group_id, extensions) = DUCKCOUNT_GROUP_IDS.new_mls_group_id(None);
 
         let [nonce] = extensions.as_slice() else {
             panic!("a channel's Welcome carries its nonce alone");
@@ -2644,7 +2658,10 @@ mod tests {
 
         assert_eq!(nonce.extension_type, ExtensionType::new(0xF0DD));
         assert_eq!(nonce.extension_data.len(), 32);
-        assert_eq!(group_id, channel_group_id(&nonce.extension_data));
+        assert_eq!(
+            group_id,
+            DUCKCOUNT_GROUP_IDS.nonce_group_id(&nonce.extension_data)
+        );
     }
 
     /// Pins the order a channel's Welcome carries its GroupInfo extensions
@@ -2698,7 +2715,7 @@ mod tests {
         );
         assert_eq!(
             creation.mls_group_id,
-            channel_group_id(&extensions[0].extension_data)
+            DUCKCOUNT_GROUP_IDS.nonce_group_id(&extensions[0].extension_data)
         );
         assert_eq!(extensions[1].extension_data, b"payload");
     }
@@ -2713,8 +2730,11 @@ mod tests {
 
         // The same client's Welcome joins once its id is derived, as a channel's.
         let bob = TestUser::new();
-        let (welcome, creator) =
-            foreign_welcome(&bob, channel_group_id(&nonce), carrying_nonce(&nonce));
+        let (welcome, creator) = foreign_welcome(
+            &bob,
+            DUCKCOUNT_GROUP_IDS.nonce_group_id(&nonce),
+            carrying_nonce(&nonce),
+        );
         bob.client
             .join_group(welcome, None, vec![creator], true)
             .unwrap();
@@ -2730,7 +2750,7 @@ mod tests {
             (vec![7u8; 4096], ExtensionList::default()),
             // Carrying a nonce it was not derived from.
             (
-                channel_group_id(&nonce),
+                DUCKCOUNT_GROUP_IDS.nonce_group_id(&nonce),
                 carrying_nonce(&rand::random::<[u8; 32]>()),
             ),
             // The id of a group the API holds, which a channel never has, even
@@ -2740,7 +2760,7 @@ mod tests {
                 let group_uuid = new_group_uuid();
 
                 (
-                    server_group_id(&group_uuid),
+                    DUCKCOUNT_GROUP_IDS.server_group_id(&group_uuid),
                     carrying_nonce(group_uuid.as_bytes()),
                 )
             },
@@ -2780,7 +2800,10 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(creation.mls_group_id, server_group_id(&group_uuid));
+        assert_eq!(
+            creation.mls_group_id,
+            DUCKCOUNT_GROUP_IDS.server_group_id(&group_uuid)
+        );
 
         let welcome = creation.welcome;
         let before = bob.store.records();
@@ -2977,7 +3000,7 @@ mod tests {
 
         let mut group = plain_client(creator_uuid.clone())
             .create_group_with_id(
-                server_group_id(&group_uuid),
+                DUCKCOUNT_GROUP_IDS.server_group_id(&group_uuid),
                 ExtensionList::default(),
                 ExtensionList::default(),
                 None,
@@ -3304,7 +3327,7 @@ mod tests {
 
         let mut group = creator
             .create_group_with_id(
-                server_group_id(&new_group_uuid()),
+                DUCKCOUNT_GROUP_IDS.server_group_id(&new_group_uuid()),
                 ExtensionList::default(),
                 ExtensionList::default(),
                 None,
@@ -5413,6 +5436,7 @@ mod tests {
         assert_eq!(
             as_alice_sees_it,
             safety_number(
+                FINGERPRINT_DOMAIN,
                 &alice.uuid,
                 &alice.client.signature_public_key(),
                 &bob.uuid,
@@ -5452,6 +5476,7 @@ mod tests {
         assert_eq!(
             as_alice_sees_it,
             Some(safety_number(
+                FINGERPRINT_DOMAIN,
                 &alice.uuid,
                 &alice.client.signature_public_key(),
                 &bob.uuid,
@@ -6326,7 +6351,10 @@ mod tests {
 
         let rejoin = rejoin_from(&alice_back, bob_group, &group_uuid, &[&bob, &carol]).unwrap();
 
-        assert_eq!(rejoin.mls_group_id, server_group_id(&group_uuid));
+        assert_eq!(
+            rejoin.mls_group_id,
+            DUCKCOUNT_GROUP_IDS.server_group_id(&group_uuid)
+        );
         assert_eq!(rejoin.epoch, epoch + 1);
 
         for group in [bob_group, carol_group] {
@@ -6687,7 +6715,7 @@ mod tests {
 
         let mut mallory_group = mallory
             .create_group_with_id(
-                server_group_id(&group_uuid),
+                DUCKCOUNT_GROUP_IDS.server_group_id(&group_uuid),
                 ExtensionList::default(),
                 ExtensionList::default(),
                 None,
@@ -7025,7 +7053,7 @@ mod tests {
         for holding_his_own_leaf in [false, true] {
             let mut forged = outsider(&bob.uuid, None)
                 .create_group_with_id(
-                    server_group_id(&group_uuid),
+                    DUCKCOUNT_GROUP_IDS.server_group_id(&group_uuid),
                     ExtensionList::default(),
                     ExtensionList::default(),
                     None,

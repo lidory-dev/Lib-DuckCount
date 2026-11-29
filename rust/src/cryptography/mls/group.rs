@@ -87,7 +87,10 @@ use mls_rs_core::crypto::SignaturePublicKey;
 use crate::cryptography::mls::{
     MAX_GROUP_MEMBERS, MlsError,
     config::{DuckCountMlsConfig, with_commit_policy},
-    identity::{credential::user_uuid_from, fingerprint::fingerprint},
+    identity::{
+        credential::user_uuid_from,
+        fingerprint::{FINGERPRINT_DOMAIN, fingerprint},
+    },
     invitation::{pin_invitees, shared_welcome, validate_invitees, welcome_payload_extensions},
     storage::{
         group_state::{Allowance, with_allowance},
@@ -230,7 +233,7 @@ impl MlsGroup {
                 let signature_key = member.signing_identity.signature_key.to_vec();
 
                 Ok(MemberInfo {
-                    fingerprint: fingerprint(&user_uuid, &signature_key),
+                    fingerprint: fingerprint(FINGERPRINT_DOMAIN, &user_uuid, &signature_key),
                     user_uuid,
                     signature_key,
                 })

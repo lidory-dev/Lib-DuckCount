@@ -1,5 +1,5 @@
 //! The UUID of a group expense, derived rather than chosen, see
-//! [`derived_uuid`](crate::cryptography::derived_uuid).
+//! [`derived_uuid`](crate::cryptography::hashing::derived_uuid).
 //!
 //! The author's device has to know an expense's UUID before posting it: the
 //! version it posts is sealed bound to that UUID and signed with it, see
@@ -9,7 +9,7 @@
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 
-use crate::cryptography::derived_uuid::mint;
+use crate::cryptography::hashing::derived_uuid::mint;
 
 /// The identity of a new group expense: the UUID, and the nonce to send the
 /// server for it to derive the same one.

@@ -2,8 +2,8 @@
 mod tests {
     use uuid::Uuid;
 
-    use crate::cryptography::derived_uuid::derive;
     use crate::cryptography::group_uuid::new_group_id;
+    use crate::cryptography::hashing::derived_uuid::derive;
     use crate::cryptography::one_time_expense_id::is_one_time_expense_creditor;
 
     #[test]

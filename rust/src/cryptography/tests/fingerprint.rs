@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod tests {
-    use crate::cryptography::mls::identity::fingerprint::{fingerprint, safety_number};
+    use crate::cryptography::mls::identity::fingerprint::{
+        FINGERPRINT_DOMAIN, fingerprint, safety_number,
+    };
 
     /// A UUID lower than [`HIGHER_UUID`], so the order of the halves is known.
     const LOWER_UUID: &str = "01234567-89ab-4cde-8f01-23456789abcd";
@@ -18,7 +20,13 @@ mod tests {
     /// The safety number of the shared vector, as seen from the lower user's
     /// device.
     fn number() -> String {
-        safety_number(LOWER_UUID, LOWER_KEY, HIGHER_UUID, HIGHER_KEY)
+        safety_number(
+            FINGERPRINT_DOMAIN,
+            LOWER_UUID,
+            LOWER_KEY,
+            HIGHER_UUID,
+            HIGHER_KEY,
+        )
     }
 
     /// The two halves of a safety number: the fingerprint of the lower UUID,
@@ -32,7 +40,13 @@ mod tests {
     #[test]
     fn test_both_sides_render_the_same_number() {
         assert_eq!(
-            safety_number(HIGHER_UUID, HIGHER_KEY, LOWER_UUID, LOWER_KEY),
+            safety_number(
+                FINGERPRINT_DOMAIN,
+                HIGHER_UUID,
+                HIGHER_KEY,
+                LOWER_UUID,
+                LOWER_KEY
+            ),
             number()
         );
     }
@@ -50,8 +64,8 @@ mod tests {
 
     #[test]
     fn test_the_halves_follow_the_order_of_the_uuids() {
-        let lower = fingerprint(LOWER_UUID, LOWER_KEY);
-        let higher = fingerprint(HIGHER_UUID, HIGHER_KEY);
+        let lower = fingerprint(FINGERPRINT_DOMAIN, LOWER_UUID, LOWER_KEY);
+        let higher = fingerprint(FINGERPRINT_DOMAIN, HIGHER_UUID, HIGHER_KEY);
 
         // Ordered by key or by fingerprint, the higher UUID's half would come
         // first.
@@ -61,7 +75,13 @@ mod tests {
         // On both devices, the lower UUID's half comes first.
         assert_eq!(number(), format!("{lower} {higher}"));
         assert_eq!(
-            safety_number(HIGHER_UUID, HIGHER_KEY, LOWER_UUID, LOWER_KEY),
+            safety_number(
+                FINGERPRINT_DOMAIN,
+                HIGHER_UUID,
+                HIGHER_KEY,
+                LOWER_UUID,
+                LOWER_KEY
+            ),
             format!("{lower} {higher}")
         );
     }
@@ -78,14 +98,26 @@ mod tests {
         let (real_lower, real_higher) = halves(&real);
 
         // The higher user's key, substituted on the lower user's device.
-        let substituted = safety_number(LOWER_UUID, LOWER_KEY, HIGHER_UUID, man_in_the_middle_key);
+        let substituted = safety_number(
+            FINGERPRINT_DOMAIN,
+            LOWER_UUID,
+            LOWER_KEY,
+            HIGHER_UUID,
+            man_in_the_middle_key,
+        );
         let (lower, higher) = halves(&substituted);
 
         assert_eq!(lower, real_lower);
         assert_ne!(higher, real_higher);
 
         // The lower user's key, substituted on the higher user's device.
-        let substituted = safety_number(HIGHER_UUID, HIGHER_KEY, LOWER_UUID, man_in_the_middle_key);
+        let substituted = safety_number(
+            FINGERPRINT_DOMAIN,
+            HIGHER_UUID,
+            HIGHER_KEY,
+            LOWER_UUID,
+            man_in_the_middle_key,
+        );
         let (lower, higher) = halves(&substituted);
 
         assert_ne!(lower, real_lower);
@@ -98,10 +130,34 @@ mod tests {
         let other_key = b"another signature key".as_slice();
 
         let variants = [
-            safety_number(other_uuid, LOWER_KEY, HIGHER_UUID, HIGHER_KEY),
-            safety_number(LOWER_UUID, other_key, HIGHER_UUID, HIGHER_KEY),
-            safety_number(LOWER_UUID, LOWER_KEY, other_uuid, HIGHER_KEY),
-            safety_number(LOWER_UUID, LOWER_KEY, HIGHER_UUID, other_key),
+            safety_number(
+                FINGERPRINT_DOMAIN,
+                other_uuid,
+                LOWER_KEY,
+                HIGHER_UUID,
+                HIGHER_KEY,
+            ),
+            safety_number(
+                FINGERPRINT_DOMAIN,
+                LOWER_UUID,
+                other_key,
+                HIGHER_UUID,
+                HIGHER_KEY,
+            ),
+            safety_number(
+                FINGERPRINT_DOMAIN,
+                LOWER_UUID,
+                LOWER_KEY,
+                other_uuid,
+                HIGHER_KEY,
+            ),
+            safety_number(
+                FINGERPRINT_DOMAIN,
+                LOWER_UUID,
+                LOWER_KEY,
+                HIGHER_UUID,
+                other_key,
+            ),
         ];
 
         for variant in variants {
@@ -113,15 +169,18 @@ mod tests {
     #[test]
     fn test_the_same_key_bound_to_another_user_renders_another_fingerprint() {
         assert_ne!(
-            fingerprint(LOWER_UUID, LOWER_KEY),
-            fingerprint(HIGHER_UUID, LOWER_KEY)
+            fingerprint(FINGERPRINT_DOMAIN, LOWER_UUID, LOWER_KEY),
+            fingerprint(FINGERPRINT_DOMAIN, HIGHER_UUID, LOWER_KEY)
         );
     }
 
     /// Without the length prefixes, both identities would hash the same bytes.
     #[test]
     fn test_moving_bytes_between_the_uuid_and_the_key_renders_another_fingerprint() {
-        assert_ne!(fingerprint("ab", b"c"), fingerprint("a", b"bc"));
+        assert_ne!(
+            fingerprint(FINGERPRINT_DOMAIN, "ab", b"c"),
+            fingerprint(FINGERPRINT_DOMAIN, "a", b"bc")
+        );
     }
 
     /// Pins the encoding both devices must reproduce, the order of the halves
@@ -132,6 +191,24 @@ mod tests {
         assert_eq!(
             number(),
             "95006 99813 14865 14424 12827 08161 76732 68463 29070 36260 62956 56594"
+        );
+    }
+
+    /// Pins the domain DuckCount's fingerprints are hashed under, which every
+    /// safety number already compared depends on.
+    #[test]
+    fn test_the_domain_is_as_known_and_separates_numbers() {
+        assert_eq!(FINGERPRINT_DOMAIN, b"DuckCount MLS identity fingerprint v1");
+
+        assert_ne!(
+            safety_number(
+                b"another domain",
+                LOWER_UUID,
+                LOWER_KEY,
+                HIGHER_UUID,
+                HIGHER_KEY
+            ),
+            number()
         );
     }
 }

@@ -1,13 +1,11 @@
 //! The UUID of a one-time expense, derived rather than chosen, see
-//! [`derived_uuid`](crate::cryptography::derived_uuid).
+//! [`derived_uuid`](crate::cryptography::hashing::derived_uuid).
 //!
 //! The creditor's device has to know an expense's UUID before posting it: the
 //! copy of the expense key it keeps on the server names the expense, and goes
 //! in the same request.
 
-use uuid::Uuid;
-
-use crate::cryptography::derived_uuid::{NONCE_LENGTH, derive, mint};
+use crate::cryptography::hashing::derived_uuid::{is_derived_from, mint};
 
 /// The identity of a new one-time expense: the nonce to send the server, and
 /// the UUID it derives from.
@@ -53,13 +51,5 @@ pub fn is_one_time_expense_creditor(
     creditor_uuid: String,
     nonce: Vec<u8>,
 ) -> bool {
-    let Ok(creditor_uuid) = Uuid::parse_str(&creditor_uuid) else {
-        return false;
-    };
-
-    let Ok(nonce) = <[u8; NONCE_LENGTH]>::try_from(nonce.as_slice()) else {
-        return false;
-    };
-
-    derive(&creditor_uuid, &nonce).to_string() == expense_uuid
+    is_derived_from(&expense_uuid, &creditor_uuid, &nonce)
 }

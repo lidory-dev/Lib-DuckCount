@@ -2,9 +2,10 @@
 mod tests {
     use sha3::{Digest, Sha3_512};
 
+    use crate::cryptography::hashing::username::{self, UsernameRules, hash_username};
     use crate::cryptography::username::{
-        DISCOVERY_USERNAME_DOMAIN, UsernameError, hash_discovery_username, hash_login_username,
-        normalize_username, validate_username,
+        DISCOVERY_USERNAME_DOMAIN, DUCKCOUNT_USERNAMES, LOGIN_USERNAME_DOMAIN, UsernameError,
+        hash_discovery_username, hash_login_username, normalize_username, validate_username,
     };
 
     #[test]
@@ -198,6 +199,79 @@ mod tests {
             hash_login_username("alice").unwrap(),
             "2ab95e8ae3df0cce2d7704137ae571ac960d213459e866b539adc43af64f48a8\
              7bb98f79add573fa32530d70fe7761ad0ad4f98f2ead61414d30ece777d6aedc"
+        );
+    }
+
+    /// Pins what a DuckCount username is checked and hashed under. Changing
+    /// any of it silently would make reserved usernames unresolvable, or lock
+    /// users out.
+    #[test]
+    fn test_duckcount_s_rules_and_domains_are_as_known() {
+        assert_eq!(
+            DUCKCOUNT_USERNAMES,
+            UsernameRules {
+                maximum_length: 32,
+                must_start_with_letter: true,
+            }
+        );
+        assert_eq!(
+            DISCOVERY_USERNAME_DOMAIN,
+            "duckcount:discovery-username:v1:"
+        );
+        assert_eq!(LOGIN_USERNAME_DOMAIN, "duckcount:login-username:v1:");
+    }
+
+    /// Each export is the generic function under DuckCount's rules and
+    /// domains, each violation reported as the error of the same name.
+    #[test]
+    fn test_the_exports_are_the_generic_functions_under_duckcount_s_rules() {
+        for typed in [
+            "alice",
+            "  Alice  ",
+            "alice@duckcount.app",
+            "",
+            "   ",
+            "@",
+            "42alice",
+            "alicé",
+            "duckcountduckcountduckcountduckcount",
+        ] {
+            assert_eq!(
+                normalize_username(typed),
+                username::normalize_username(typed)
+            );
+            assert_eq!(
+                validate_username(typed),
+                username::validate_username(typed, &DUCKCOUNT_USERNAMES)
+                    .map_err(UsernameError::from)
+            );
+            assert_eq!(
+                hash_discovery_username(typed),
+                hash_username(DISCOVERY_USERNAME_DOMAIN, typed, &DUCKCOUNT_USERNAMES)
+                    .map_err(UsernameError::from)
+            );
+            assert_eq!(
+                hash_login_username(typed),
+                hash_username(LOGIN_USERNAME_DOMAIN, typed, &DUCKCOUNT_USERNAMES)
+                    .map_err(UsernameError::from)
+            );
+        }
+    }
+
+    #[test]
+    fn test_the_errors_read_as_known() {
+        assert_eq!(UsernameError::Empty.to_string(), "A username is required.");
+        assert_eq!(
+            UsernameError::TooLong.to_string(),
+            "A username cannot be longer than 32."
+        );
+        assert_eq!(
+            UsernameError::MustStartWithLetter.to_string(),
+            "A username must start with a letter."
+        );
+        assert_eq!(
+            UsernameError::InvalidCharacter.to_string(),
+            "A username may only contain letters and digits."
         );
     }
 }

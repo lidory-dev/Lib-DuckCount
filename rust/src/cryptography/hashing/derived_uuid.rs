@@ -22,7 +22,7 @@ use sha3::{Digest, Sha3_256};
 use uuid::Uuid;
 
 /// Length of the nonce a UUID is derived from, in bytes.
-pub(crate) const NONCE_LENGTH: usize = 16;
+pub const NONCE_LENGTH: usize = 16;
 
 /// Draws a nonce for something new `creator_uuid` creates, and derives its
 /// UUID from it.
@@ -31,7 +31,7 @@ pub(crate) const NONCE_LENGTH: usize = 16;
 ///
 /// * `Option<(Vec<u8>, String)>` - The nonce and the UUID, or `None` when
 ///   `creator_uuid` is not a UUID.
-pub(crate) fn mint(creator_uuid: &str) -> Option<(Vec<u8>, String)> {
+pub fn mint(creator_uuid: &str) -> Option<(Vec<u8>, String)> {
     let creator_uuid = Uuid::parse_str(creator_uuid).ok()?;
 
     let mut nonce = [0u8; NONCE_LENGTH];
@@ -41,7 +41,7 @@ pub(crate) fn mint(creator_uuid: &str) -> Option<(Vec<u8>, String)> {
 }
 
 /// The UUID of what `creator_uuid` creates with `nonce`.
-pub(crate) fn derive(creator_uuid: &Uuid, nonce: &[u8; NONCE_LENGTH]) -> Uuid {
+pub fn derive(creator_uuid: &Uuid, nonce: &[u8; NONCE_LENGTH]) -> Uuid {
     let digest = Sha3_256::new()
         .chain_update(creator_uuid.as_bytes())
         .chain_update(nonce)
@@ -51,4 +51,23 @@ pub(crate) fn derive(creator_uuid: &Uuid, nonce: &[u8; NONCE_LENGTH]) -> Uuid {
     bytes.copy_from_slice(&digest[..16]);
 
     Uuid::new_v8(bytes)
+}
+
+/// Whether `nonce` derives `uuid` from `creator_uuid`, as [`mint`] would have.
+///
+/// # Returns
+///
+/// * `bool` - Whether it does. False as well when `creator_uuid` is not a
+///   UUID, `nonce` is not [`NONCE_LENGTH`] bytes, or `uuid` is not written
+///   the way [`mint`] writes one.
+pub fn is_derived_from(uuid: &str, creator_uuid: &str, nonce: &[u8]) -> bool {
+    let Ok(creator_uuid) = Uuid::parse_str(creator_uuid) else {
+        return false;
+    };
+
+    let Ok(nonce) = <[u8; NONCE_LENGTH]>::try_from(nonce) else {
+        return false;
+    };
+
+    derive(&creator_uuid, &nonce).to_string() == uuid
 }
