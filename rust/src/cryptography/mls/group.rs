@@ -250,10 +250,10 @@ impl MlsGroup {
     /// [`process_incoming_message`](Self::process_incoming_message). Such a
     /// removal seats nobody, and the update path it carries is its
     /// committer's own, held to the key their leaf already had, see
-    /// `check_member_committer_leaf` in `config.rs`, and a resync seats the
-    /// member it removes again, under the key their leaf held, see
-    /// `allows_rejoin` there, so every key in the tree is still one the
-    /// creator seated. And the creator's host seats only
+    /// `check_member_committer_leaf` in lidory-crypto-core's `mls::config`,
+    /// and a resync seats the member it removes again, under the key their
+    /// leaf held, see `allows_rejoin` there, so every key in the tree is
+    /// still one the creator seated. And the creator's host seats only
     /// contacts it has pinned, each checked against that pin as
     /// [`MlsClient::create_group`] or [`add_members`](Self::add_members) adds
     /// them. Both pin anybody not pinned yet from whichever key package the

@@ -1442,8 +1442,8 @@ mod tests {
     }
 
     /// A [`GroupStateStorage`] keeping nothing, but how large the largest
-    /// record it was handed is: what a group stores, measured past what a test
-    /// lets it store.
+    /// record it was handed is: what a group stores, measured outside any
+    /// limit on what it may store.
     #[derive(Clone, Default)]
     struct LargestRecord(Arc<Mutex<usize>>);
 
@@ -1495,9 +1495,9 @@ mod tests {
     #[test]
     fn test_a_group_of_a_hundred_may_hold_a_pending_addition_or_removal() {
         // Measured on a plain mls-rs creator running the rules of this library,
-        // as a test lets a group of a hundred store less than it takes: how
-        // much a pending Commit adds to the group at rest, which a group stored
-        // at rest as full as it may be has to have room for.
+        // outside any limit on what a group may store: how much a pending
+        // Commit adds to the group at rest, which a group stored at rest as
+        // full as it may be has to have room for.
         let largest = LargestRecord::default();
         let creator = plain_client_storing_in(Uuid::new_v4().to_string(), largest.clone());
 
