@@ -1,6 +1,8 @@
 //! DuckCount's own values crossing the uniffi boundary, beside the shared
 //! ones of [`types`](lidory_crypto_core::mls::types).
 
+use lidory_crypto_core::mls::types::PinnedIdentity;
+
 /// What a Welcome says, read without joining the group it is for, see
 /// [`MlsClient::inspect_welcome`].
 ///
@@ -60,6 +62,30 @@ pub struct WelcomeInspection {
     /// [`MlsClient::generate_key_packages`]: crate::cryptography::mls::client::MlsClient::generate_key_packages
     /// [`GroupJoin::from_last_resort`]: lidory_crypto_core::mls::types::GroupJoin::from_last_resort
     pub from_last_resort: bool,
+}
+
+/// What [`MlsClient::check_pin_copy`] found, comparing the copy of every pin
+/// the host keeps with the pins the store holds, and did about it.
+///
+/// [`MlsClient::check_pin_copy`]: crate::cryptography::mls::client::MlsClient::check_pin_copy
+#[derive(uniffi::Record, Debug, PartialEq, Eq)]
+pub struct PinCopyCheck {
+    /// The users the store had lost the pin of, pinned again to the key the
+    /// copy holds for them: after a log-out, everybody in the copy.
+    pub restored_user_uuids: Vec<String>,
+    /// The users the store holds another key for than the copy does, a key
+    /// the host never cleared for them. Their pin is left as it is, and the
+    /// host warns the user about each of them, as about a changed key.
+    pub mismatched_user_uuids: Vec<String>,
+    /// The users whose pin held a key the host cleared for them, which a
+    /// store rolled back brought back: it is cleared again, and where the
+    /// copy holds a key for them, that key is pinned instead.
+    pub cleared_again_user_uuids: Vec<String>,
+    /// Pins the store holds and the copy lacks, other than cleared keys: a
+    /// call whose identity record failed to be written once its pins were
+    /// leaves them. The host adds each to its copy, as it adds a user pinned
+    /// just now.
+    pub uncopied_pins: Vec<PinnedIdentity>,
 }
 
 /// Whose Commits a member of a group the DuckCount API holds applies, given

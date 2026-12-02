@@ -1,5 +1,7 @@
 //! The MLS client: one user's identity, key packages, and groups.
 
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[cfg(doc)]
@@ -27,7 +29,7 @@ use crate::cryptography::mls::{
     group_information::{self, GroupInformation},
     invitation::{welcome_payload, welcome_payload_extensions},
     one_time_expense::{self, OneTimeExpenseManifest, OneTimeExpenseSettledMark},
-    types::WelcomeInspection,
+    types::{PinCopyCheck, WelcomeInspection},
 };
 #[cfg(doc)]
 use crate::cryptography::mls::{MAX_GROUP_MEMBERS, group_id};
@@ -61,8 +63,8 @@ impl MlsClient {
     /// The pins are checked as the client opens, and a store holding them as
     /// versions of lidory-crypto-core before the pin map did is migrated, one
     /// way: those versions no longer open it. Before anything else, the host
-    /// then puts back every pin it keeps a copy of, see
-    /// [`pinned_signature_key`](Self::pinned_signature_key).
+    /// then checks the copy it keeps of every pin against them, see
+    /// [`check_pin_copy`](Self::check_pin_copy).
     ///
     /// # Arguments
     ///
@@ -108,10 +110,10 @@ impl MlsClient {
     /// rejected by everyone who has already pinned the old one.
     ///
     /// Any signature key already stored locally is replaced. The pins are
-    /// checked and kept, as [`new`](Self::new) does, and the host puts back
-    /// every pin it keeps a copy of before anything else, see
-    /// [`pinned_signature_key`](Self::pinned_signature_key): after a log-out,
-    /// that copy is all there is of them.
+    /// checked and kept, as [`new`](Self::new) does, and the host checks its
+    /// copy of every pin against them before anything else, see
+    /// [`check_pin_copy`](Self::check_pin_copy): after a log-out, that copy is
+    /// what puts them back.
     ///
     /// # Arguments
     ///
@@ -730,9 +732,8 @@ impl MlsClient {
     /// nothing alone. The group is confirmed only once this device has read a
     /// Commit or an application message from every member the group holds,
     /// each pinned before the rejoin, as after a log-out the copy of every pin
-    /// the host put back pins them, see
-    /// [`pinned_signature_key`](Self::pinned_signature_key): a departed member
-    /// holds it back until somebody removes them. Whoever
+    /// the host put back pins them, see [`check_pin_copy`](Self::check_pin_copy):
+    /// a departed member holds it back until somebody removes them. Whoever
     /// made a removal is past the epoch it ended, and refuses this device's
     /// Commit unless it is for the epoch they are in. Even that falls short
     /// where another member, logged out across that removal too, rejoined the
@@ -1009,36 +1010,21 @@ impl MlsClient {
     ///   read with this: the `newly_pinned_user_uuids` of
     ///   [`create_group`](Self::create_group), [`join_group`](Self::join_group)
     ///   and [`MlsGroup::add_members`], what [`MlsGroup::pin_members`] and
-    ///   [`pin_identities`](Self::pin_identities) return. One whose key its
-    ///   copy already holds lost their pin, and the host warns the user, see
+    ///   [`pin_identities`](Self::pin_identities) return, and the
+    ///   `uncopied_pins` of [`check_pin_copy`](Self::check_pin_copy). One whose
+    ///   key its copy already holds lost their pin, and the host warns the
+    ///   user, see
     ///   [`GroupJoin::newly_pinned_user_uuids`](lidory_crypto_core::mls::types::GroupJoin::newly_pinned_user_uuids).
     /// - It adds the key of the user it pinned with [`MlsGroup::pin_member`]
     ///   or [`pin_identity`](Self::pin_identity). It removes the one it cleared
     ///   with [`clear_identity_pin`](Self::clear_identity_pin), and keeps that
     ///   key aside, as cleared for that user, until that same key is pinned for
     ///   them again.
-    /// - The first time it opens a client it keeps no copy for, as at the
-    ///   first open after the upgrade to the pin map, it takes its copy from
-    ///   [`pinned_identities`](Self::pinned_identities).
     /// - Each time the process that changes pins opens the client, see
     ///   [`pin_identity`](Self::pin_identity), before anything is sent,
-    ///   processed or pruned, it passes its whole copy to
-    ///   [`pin_identities`](Self::pin_identities), which writes what the store
-    ///   lacks, all of it or, if one user's key differs, nothing.
-    ///   `IdentityKeyMismatch` there names a user the store holds another key
-    ///   for than the copy does. If the store's key, read with this, is one the
-    ///   host keeps aside as cleared for that user, a rollback brought it back:
-    ///   the host clears that pin and pins the key its copy holds with
-    ///   [`pin_identity`](Self::pin_identity). Otherwise it warns the user
-    ///   about that contact and leaves that pin as it is. Either way it calls
-    ///   [`pin_identities`](Self::pin_identities) again, leaving out every user
-    ///   whose pin it left as it is, until a call succeeds.
-    /// - It then compares the copy with
-    ///   [`pinned_identities`](Self::pinned_identities). It clears again a pin
-    ///   its copy lacks that holds a key it keeps aside as cleared for that
-    ///   user, and adds any other pin its copy lacks as it would a user pinned
-    ///   just now: a call whose identity record failed to be written once its
-    ///   pins were leaves one.
+    ///   processed or pruned, it passes its copy and the keys it keeps aside to
+    ///   [`check_pin_copy`](Self::check_pin_copy), which puts back what the
+    ///   store lacks.
     ///
     /// [`MlsGroup::add_members`]: crate::cryptography::mls::group::MlsGroup::add_members
     /// [`MlsGroup::pin_members`]: crate::cryptography::mls::group::MlsGroup::pin_members
@@ -1062,7 +1048,8 @@ impl MlsClient {
     /// Every signature key pinned, by user UUID in order.
     ///
     /// What the host compares the copy it keeps of every pin with, see
-    /// [`pinned_signature_key`](Self::pinned_signature_key).
+    /// [`check_pin_copy`](Self::check_pin_copy), which does it as the client
+    /// opens.
     ///
     /// # Errors
     ///
@@ -1078,7 +1065,7 @@ impl MlsClient {
     /// pinned.
     ///
     /// For putting back one pin the host kept; for every pin it kept, see
-    /// [`pin_identities`](Self::pin_identities). It refuses rather than
+    /// [`check_pin_copy`](Self::check_pin_copy). It refuses rather than
     /// overwrites: a restored pin disagreeing with one this client already
     /// holds is the same event pinning exists to report, and the fact that
     /// one of the two came from a backup makes it no less worth reporting.
@@ -1112,9 +1099,6 @@ impl MlsClient {
     /// does, in one write: all of them or, if one has another key pinned,
     /// none. Nothing is written when every one of them is pinned already.
     ///
-    /// This is how the host puts back the pins it keeps each time it opens
-    /// the client, see [`pinned_signature_key`](Self::pinned_signature_key).
-    ///
     /// # Returns
     ///
     /// * `Result<Vec<String>, MlsError>` - The UUIDs nothing was pinned for
@@ -1131,6 +1115,166 @@ impl MlsClient {
     ///   [`pin_identity`](Self::pin_identity).
     pub fn pin_identities(&self, identities: Vec<PinnedIdentity>) -> Result<Vec<String>, MlsError> {
         self.0.pin_identities(identities)
+    }
+
+    /// Checks the copy the host keeps of every pin against the pins the store
+    /// holds, and puts back what the store lacks, see
+    /// [`pinned_signature_key`](Self::pinned_signature_key).
+    ///
+    /// The process that changes pins calls it each time it opens the client,
+    /// before anything is sent, processed or pruned; a second process opens
+    /// the client only once that open has returned, and calls none of this,
+    /// see [`pin_identity`](Self::pin_identity). A host keeping no copy yet,
+    /// as at the first
+    /// open after the upgrade to the pin map, passes an empty one: every pin
+    /// then comes back in [`PinCopyCheck::uncopied_pins`], which it takes as
+    /// its copy.
+    ///
+    /// The copy goes back in one write, all of it or nothing, see
+    /// [`pin_identities`](Self::pin_identities), once every user the store
+    /// holds another key for than the copy does is settled:
+    ///
+    /// - If the store's key for them is one the host keeps aside as cleared
+    ///   for them, a store rolled back brought back a pin the host cleared:
+    ///   that pin is cleared again, and the key the copy holds pinned instead.
+    ///   They are named in [`PinCopyCheck::cleared_again_user_uuids`].
+    /// - Otherwise their pin is left as it is, and they are named in
+    ///   [`PinCopyCheck::mismatched_user_uuids`]: the host warns the user
+    ///   about that contact, as about a changed key.
+    ///
+    /// The rest of the copy then goes back, the users the store had lost
+    /// named in [`PinCopyCheck::restored_user_uuids`]. Last, every pin the
+    /// copy lacks is looked at: one holding a key the host keeps aside as
+    /// cleared for its user is cleared again, and any other is named in
+    /// [`PinCopyCheck::uncopied_pins`], for the host to add to its copy.
+    ///
+    /// Calling it again after an error is safe: what it did before stays
+    /// done, and the rest is done then, though the second call names only
+    /// what it did itself.
+    ///
+    /// # Arguments
+    ///
+    /// * `copy` - The copy the host keeps of every pin, one key a user: the
+    ///   same key twice for a user counts once.
+    /// * `cleared` - The keys the host cleared with
+    ///   [`clear_identity_pin`](Self::clear_identity_pin) and keeps aside, each
+    ///   with the user it was cleared for, until that same key is pinned for
+    ///   them again.
+    ///
+    /// # Returns
+    ///
+    /// * `Result<PinCopyCheck, MlsError>` - Who was put back, who holds
+    ///   another key, whose cleared pin came back, and the pins the copy
+    ///   lacks.
+    ///
+    /// # Errors
+    ///
+    /// * `MlsError::InvalidCredential` - If a UUID in `copy` or `cleared` is
+    ///   not a canonical UUID, or `copy` holds two keys for one user. Nothing
+    ///   is changed.
+    /// * `MlsError::IdentityKeyMismatch` - If another key is pinned for a user
+    ///   while it settles them, which only another call changing pins at the
+    ///   same time does: the host makes none, see above.
+    /// * `MlsError::StorageFailed` - If the host storage fails. Clearing a pin
+    ///   again and pinning the key the copy holds are two writes: failing
+    ///   between them leaves that user with no pin, so the host calls this
+    ///   again before anything else.
+    /// * `MlsError::StorageIntegrityFailed` - As for
+    ///   [`pin_identity`](Self::pin_identity).
+    pub fn check_pin_copy(
+        &self,
+        copy: Vec<PinnedIdentity>,
+        cleared: Vec<PinnedIdentity>,
+    ) -> Result<PinCopyCheck, MlsError> {
+        // Checked before anything is written: a UUID in `cleared` not in
+        // canonical form would match no pin, and the pin it stands for would
+        // be taken for one the host never cleared.
+        for kept in &cleared {
+            self.0.pinned_signature_key(kept.user_uuid.clone())?;
+        }
+
+        // One key a user, or a user named twice under two keys would be
+        // taken for one the store holds another key for, and left unpinned.
+        let mut copied = BTreeMap::new();
+
+        for identity in copy {
+            match copied.entry(identity.user_uuid) {
+                Entry::Vacant(entry) => {
+                    entry.insert(identity.signature_key);
+                }
+                Entry::Occupied(entry) if *entry.get() == identity.signature_key => {}
+                Entry::Occupied(_) => return Err(MlsError::InvalidCredential),
+            }
+        }
+
+        let is_cleared = |user_uuid: &str, signature_key: &[u8]| {
+            cleared.iter().any(|kept| {
+                kept.user_uuid == user_uuid && kept.signature_key.as_slice() == signature_key
+            })
+        };
+
+        let mut mismatched = BTreeSet::new();
+        let mut cleared_again = BTreeSet::new();
+
+        // Each round either succeeds or settles the user it names, who is
+        // then cleared again or left out, once each: it ends.
+        let restored_user_uuids = loop {
+            let left_in = copied
+                .iter()
+                .filter(|(user_uuid, _)| !mismatched.contains(*user_uuid))
+                .map(|(user_uuid, signature_key)| PinnedIdentity {
+                    user_uuid: user_uuid.clone(),
+                    signature_key: signature_key.clone(),
+                })
+                .collect();
+
+            let user_uuid = match self.0.pin_identities(left_in) {
+                Ok(restored) => break restored,
+                Err(MlsError::IdentityKeyMismatch(user_uuid)) => user_uuid,
+                Err(error) => return Err(error),
+            };
+
+            let copied_key = copied
+                .get(&user_uuid)
+                .ok_or_else(|| MlsError::IdentityKeyMismatch(user_uuid.clone()))?;
+
+            match self.0.pinned_signature_key(user_uuid.clone())? {
+                Some(stored)
+                    if is_cleared(&user_uuid, &stored) && !cleared_again.contains(&user_uuid) =>
+                {
+                    self.0.clear_identity_pin(user_uuid.clone())?;
+                    self.0.pin_identity(user_uuid.clone(), copied_key.clone())?;
+                    cleared_again.insert(user_uuid);
+                }
+                // A second mismatch for a user cleared again, which only
+                // another call changing pins meanwhile makes, ends here too.
+                _ => {
+                    mismatched.insert(user_uuid);
+                }
+            }
+        };
+
+        let mut uncopied_pins = Vec::new();
+
+        for pinned in self.0.pinned_identities()? {
+            if copied.contains_key(&pinned.user_uuid) {
+                continue;
+            }
+
+            if is_cleared(&pinned.user_uuid, &pinned.signature_key) {
+                self.0.clear_identity_pin(pinned.user_uuid.clone())?;
+                cleared_again.insert(pinned.user_uuid);
+            } else {
+                uncopied_pins.push(pinned);
+            }
+        }
+
+        Ok(PinCopyCheck {
+            restored_user_uuids,
+            mismatched_user_uuids: mismatched.into_iter().collect(),
+            cleared_again_user_uuids: cleared_again.into_iter().collect(),
+            uncopied_pins,
+        })
     }
 
     /// Forgets the signature key pinned for a user, so the next one they are
@@ -1150,7 +1294,7 @@ impl MlsClient {
     /// pin from the copy it keeps of every pin and keeps the key it cleared
     /// aside, to clear it again should a rollback bring it back, until that
     /// same key is pinned for that user again, see
-    /// [`pinned_signature_key`](Self::pinned_signature_key).
+    /// [`check_pin_copy`](Self::check_pin_copy).
     ///
     /// Pins change under a lock one process holds, see
     /// [`pin_identity`](Self::pin_identity).

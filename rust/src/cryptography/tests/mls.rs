@@ -55,7 +55,7 @@ mod tests {
         self, OneTimeExpenseBeneficiary, OneTimeExpenseManifest, OneTimeExpenseSettledMark,
         SealedValue, verify_one_time_expense, verify_one_time_expense_settled_mark,
     };
-    use crate::cryptography::mls::types::CommitPolicy;
+    use crate::cryptography::mls::types::{CommitPolicy, PinCopyCheck};
     use crate::cryptography::mls::{DUCKCOUNT_MLS, MAX_GROUP_MEMBERS, max_group_members};
     use crate::cryptography::tests::{from_hex, to_hex};
 
@@ -3370,6 +3370,156 @@ mod tests {
                 .pin_identities(copy)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    /// A store a log-out emptied takes back the whole copy, and one opened
+    /// with no copy yet hands every pin over for one.
+    #[test]
+    fn test_checking_the_pin_copy_puts_back_what_the_store_lost() {
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+        let carol = TestUser::new();
+
+        for peer in [&bob, &carol] {
+            alice
+                .client
+                .pin_identity(peer.uuid.clone(), peer.client.signature_public_key())
+                .unwrap();
+        }
+
+        // The first open with no copy kept.
+        let check = alice.client.check_pin_copy(Vec::new(), Vec::new()).unwrap();
+        let copy = check.uncopied_pins.clone();
+
+        assert_eq!(
+            check,
+            PinCopyCheck {
+                restored_user_uuids: Vec::new(),
+                mismatched_user_uuids: Vec::new(),
+                cleared_again_user_uuids: Vec::new(),
+                uncopied_pins: sorted(vec![pinned(&bob), pinned(&carol)]),
+            }
+        );
+
+        let signed_back_in = signed_back_in(&alice, &[]);
+        let check = signed_back_in
+            .client
+            .check_pin_copy(copy.clone(), Vec::new())
+            .unwrap();
+
+        assert_eq!(
+            check.restored_user_uuids,
+            copy.iter()
+                .map(|identity| identity.user_uuid.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(check.mismatched_user_uuids.is_empty());
+        assert!(check.cleared_again_user_uuids.is_empty());
+        assert!(check.uncopied_pins.is_empty());
+        assert_eq!(signed_back_in.client.pinned_identities().unwrap(), copy);
+    }
+
+    /// A pin the store holds under another key than the copy is left, and
+    /// named, without holding back the rest of the copy; one the host cleared,
+    /// brought back by a store rolled back, is cleared again.
+    #[test]
+    fn test_checking_the_pin_copy_settles_each_key_it_disagrees_on() {
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+        let carol = TestUser::new();
+        let dave = TestUser::new();
+        let erin = TestUser::new();
+
+        let old_key = b"a key cleared since".to_vec();
+        let other_key = b"a key never seen".to_vec();
+
+        // The store, as a rollback left it: Bob under a key the host cleared
+        // for him, Carol under one it never knew, Dave under a key the host
+        // cleared and holds no copy for, Erin lost.
+        for (peer, key) in [(&bob, &old_key), (&carol, &other_key), (&dave, &old_key)] {
+            alice
+                .client
+                .pin_identity(peer.uuid.clone(), key.clone())
+                .unwrap();
+        }
+
+        let copy = vec![pinned(&bob), pinned(&carol), pinned(&erin)];
+        let cleared = [&bob, &dave]
+            .into_iter()
+            .map(|peer| PinnedIdentity {
+                user_uuid: peer.uuid.clone(),
+                signature_key: old_key.clone(),
+            })
+            .collect();
+
+        let check = alice.client.check_pin_copy(copy, cleared).unwrap();
+
+        let mut cleared_again = uuids(&[&bob, &dave]);
+        cleared_again.sort();
+
+        assert_eq!(
+            check,
+            PinCopyCheck {
+                restored_user_uuids: uuids(&[&erin]),
+                mismatched_user_uuids: uuids(&[&carol]),
+                cleared_again_user_uuids: cleared_again,
+                uncopied_pins: Vec::new(),
+            }
+        );
+        assert_eq!(
+            alice.client.pinned_identities().unwrap(),
+            sorted(vec![
+                pinned(&bob),
+                PinnedIdentity {
+                    user_uuid: carol.uuid.clone(),
+                    signature_key: other_key,
+                },
+                pinned(&erin),
+            ])
+        );
+    }
+
+    /// A copy or a list of cleared keys naming a UUID not in canonical form,
+    /// or a copy holding two keys for one user, changes nothing; the same key
+    /// twice counts once.
+    #[test]
+    fn test_checking_a_pin_copy_it_cannot_take_changes_nothing() {
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+
+        let uppercase = PinnedIdentity {
+            user_uuid: bob.uuid.to_uppercase(),
+            signature_key: bob.client.signature_public_key(),
+        };
+        let other_key = PinnedIdentity {
+            user_uuid: bob.uuid.clone(),
+            signature_key: b"another key".to_vec(),
+        };
+
+        let before = alice.store.records();
+
+        for (copy, cleared) in [
+            (vec![pinned(&bob), uppercase.clone()], Vec::new()),
+            (vec![pinned(&bob)], vec![uppercase]),
+            (vec![pinned(&bob), other_key], Vec::new()),
+        ] {
+            assert!(matches!(
+                alice.client.check_pin_copy(copy, cleared),
+                Err(MlsError::InvalidCredential)
+            ));
+            assert_eq!(alice.store.records(), before);
+        }
+
+        let check = alice
+            .client
+            .check_pin_copy(vec![pinned(&bob), pinned(&bob)], Vec::new())
+            .unwrap();
+
+        assert_eq!(check.restored_user_uuids, uuids(&[&bob]));
+        assert_eq!(
+            alice.client.pinned_identities().unwrap(),
+            vec![pinned(&bob)]
         );
     }
 }
