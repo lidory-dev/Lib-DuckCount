@@ -22,8 +22,10 @@
 //! mls-rs builds a Commit from outside the group already applied, and the
 //! group it stores is in the epoch the Commit makes. It holds nothing of the
 //! epoch before, which this device never held, so there is nothing to go back
-//! to: refused, the group is deleted, and rejoined again from a GroupInfo of
-//! the epoch the server is in.
+//! to. Refused because another Commit took its epoch, the group is deleted,
+//! and rejoined from a GroupInfo of the epoch the server is in; refused for
+//! any other reason, or with its fate unknown, it is rejoined again without
+//! being deleted.
 //!
 //! # Concurrent commits
 //!
@@ -75,6 +77,8 @@
 //! of their own still pending cleared as they apply it, and a rejoin that lost
 //! is deleted and made again, see above.
 
+#[cfg(doc)]
+use lidory_crypto_core::mls::tree_bounds::{self, max_tree_message_len};
 use lidory_crypto_core::mls::{
     commit_rule::CommitRule,
     group,
@@ -85,7 +89,9 @@ use lidory_crypto_core::mls::{
 use lidory_crypto_core::signatures::error::MlsError;
 
 #[cfg(doc)]
-use crate::cryptography::mls::MAX_GROUP_MEMBERS;
+use crate::cryptography::mls::config::MAX_MESSAGE_LEN;
+#[cfg(doc)]
+use crate::cryptography::mls::{MAX_GROUP_MEMBERS, client::MlsClient};
 use crate::cryptography::mls::{invitation::welcome_payload_extensions, types::CommitPolicy};
 
 /// A group this user belongs to.
@@ -213,19 +219,31 @@ impl MlsGroup {
     /// again because it can have changed since the join, and a member who
     /// committed others in must not get to decide who they are.
     ///
+    /// It is also how the host recovers a join that failed once it stored the
+    /// group, see [`MlsClient::join_group`].
+    ///
     /// [`MlsClient::join_group`]: crate::cryptography::mls::client::MlsClient::join_group
+    ///
+    /// # Returns
+    ///
+    /// * `Result<Vec<String>, MlsError>` - The UUIDs of the members nothing
+    ///   was pinned for until now, which the host adds to its copy of every
+    ///   pin, see [`MlsClient::pinned_signature_key`].
     ///
     /// # Errors
     ///
     /// * `MlsError::UnexpectedMembers` - If the members are no longer exactly
     ///   this user and `expected_members`.
     /// * `MlsError::IdentityKeyMismatch` - If a different key is pinned for one
-    ///   of them by now.
+    ///   of them by now. Nobody is pinned.
     /// * `MlsError::InvalidCredential` - If a member's credential is malformed.
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
     /// * `MlsError::StorageFailed` - If the host storage fails.
-    /// * `MlsError::StorageIntegrityFailed` - If a stored pin fails authentication.
-    pub fn pin_members(&self, expected_members: Vec<String>) -> Result<(), MlsError> {
+    /// * `MlsError::StorageIntegrityFailed` - If the pin map or the identity
+    ///   record is missing or fails authentication, the map was rolled back,
+    ///   or the identity record holds another key than this client's, see
+    ///   [`MlsClient::pin_identity`].
+    pub fn pin_members(&self, expected_members: Vec<String>) -> Result<Vec<String>, MlsError> {
         self.0.pin_members(expected_members)
     }
 
@@ -272,7 +290,9 @@ impl MlsGroup {
     /// [`MlsClient::create_group`] pinning its invitees. They are then pinned
     /// as anybody the user sent a request to is, before they answer it, and
     /// the host goes by what they are to the user, not by the pin. A key
-    /// already pinned for them is checked instead, and left as it was.
+    /// already pinned for them is checked instead, and left as it was. The
+    /// host adds the key pinned to its copy of every pin, see
+    /// [`MlsClient::pinned_signature_key`].
     ///
     /// [`MlsClient::join_group`]: crate::cryptography::mls::client::MlsClient::join_group
     /// [`MlsClient::create_group`]: crate::cryptography::mls::client::MlsClient::create_group
@@ -292,7 +312,10 @@ impl MlsGroup {
     /// * `MlsError::InvalidCredential` - If a member's credential is malformed.
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
     /// * `MlsError::StorageFailed` - If the host storage fails.
-    /// * `MlsError::StorageIntegrityFailed` - If a stored pin fails authentication.
+    /// * `MlsError::StorageIntegrityFailed` - If the pin map or the identity
+    ///   record is missing or fails authentication, the map was rolled back,
+    ///   or the identity record holds another key than this client's, see
+    ///   [`MlsClient::pin_identity`].
     pub fn pin_member(&self, user_uuid: String) -> Result<(), MlsError> {
         self.0.pin_member(user_uuid)
     }
@@ -316,7 +339,9 @@ impl MlsGroup {
     /// * `MlsError::InvalidCredential` - If a member's credential is malformed.
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
     /// * `MlsError::StorageFailed` - If the host storage fails.
-    /// * `MlsError::StorageIntegrityFailed` - If a stored pin fails authentication.
+    /// * `MlsError::StorageIntegrityFailed` - If the pin map or the identity
+    ///   record is missing or fails authentication, or the map was rolled
+    ///   back.
     pub fn verify_members(&self, expected_members: Vec<String>) -> Result<(), MlsError> {
         self.0.verify_members(expected_members)
     }
@@ -355,7 +380,10 @@ impl MlsGroup {
     /// A Commit of this user's pending changes nothing of it: it is of the
     /// epoch the group is in until the Commit is applied. Once a Commit is
     /// applied, from anybody, the GroupInfo describes an epoch that ended, and
-    /// a Commit built from it is refused by every member.
+    /// a Commit built from it is refused by every member who applied that
+    /// one. A member it removed holds that epoch still, sent it or not, until
+    /// their host deletes the group, and takes it, see
+    /// [`MlsClient::rejoin_group`].
     ///
     /// [`MlsClient::rejoin_group`]: crate::cryptography::mls::client::MlsClient::rejoin_group
     ///
@@ -377,41 +405,58 @@ impl MlsGroup {
     /// Produces the Commit for the members already in the group and the one
     /// Welcome every new member joins from, exactly the body of
     /// `POST /groups/{uuid}/members`. The Commit stays pending until the server
-    /// accepts it. Each new member's signature key is pinned to them either way.
+    /// accepts it. Each new member's signature key is pinned to them either
+    /// way, once the pending state is stored, and those nothing was pinned for
+    /// before are named in [`AddMembersOutput::newly_pinned_user_uuids`],
+    /// which the host adds to its copy of every pin, see
+    /// [`MlsClient::pinned_signature_key`].
     ///
     /// # Arguments
     ///
     /// * `invitees` - The user UUID and fetched key package of each new member.
     /// * `welcome_payload` - What to hand the new members, if anything, as
-    ///   [`MlsClient::create_group`] does. The members already in the group
-    ///   can read it too.
+    ///   [`MlsClient::create_group`] does, the Welcome held to the same
+    ///   length. The members already in the group can read it too.
     ///
     /// [`MlsClient::create_group`]: crate::cryptography::mls::client::MlsClient::create_group
     ///
     /// # Returns
     ///
-    /// * `Result<AddMembersOutput, MlsError>` - The Commit and the Welcome.
+    /// * `Result<AddMembersOutput, MlsError>` - The Commit, the Welcome, and
+    ///   the new members pinned just now.
     ///
     /// # Errors
     ///
-    /// * `MlsError::TooManyMembers` - If the group would hold more than
-    ///   [`MAX_GROUP_MEMBERS`] members. Nothing is built.
-    /// * `MlsError::UnexpectedMembers` - If a member's proposal to add somebody
-    ///   is held for this epoch, which the Commit would add as well. Nothing is
+    /// * `MlsError::TooManyMembers` - If the group the Commit makes would hold
+    ///   more than [`MAX_GROUP_MEMBERS`] members, departing members whose
+    ///   proposals to remove themselves it takes not counted. Nothing is
     ///   built.
     /// * `MlsError::GroupStateTooLarge` - If the group would grow past the most a
     ///   group may store.
     /// * `MlsError::UnusableKeyPackages` - Naming every invitee whose key
     ///   package cannot be used, see
-    ///   [`validate_invitees`](lidory_crypto_core::mls::invitation::validate_invitees).
-    ///   Nothing is built.
+    ///   [`validate_invitees`](lidory_crypto_core::mls::invitation::validate_invitees),
+    ///   one past the bounds of [`tree_bounds`] included. Nothing is built.
     /// * `MlsError::IdentityKeyMismatch` - If an invitee's signature key differs
     ///   from the one pinned for them.
     /// * `MlsError::UnmatchedWelcome` - If an invitee has no secret in the Welcome.
+    /// * `MlsError::UnauthorizedChange` - If the tree the Commit makes would be
+    ///   past the bounds every member holds it to, see [`tree_bounds`]: every
+    ///   member would refuse it. The Commit is discarded, and nothing is
+    ///   stored.
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
     /// * `MlsError::ProtocolFailed` - If `invitees` is empty (nothing is built),
-    ///   a Commit is already pending, or the Commit cannot be built.
-    /// * `MlsError::StorageFailed` - If the pending state cannot be stored.
+    ///   a Commit is already pending, the Commit cannot be built, or the
+    ///   Welcome would be longer than [`max_tree_message_len`] allows, which no
+    ///   new member joins from (the Commit is discarded, and nothing is
+    ///   stored).
+    /// * `MlsError::StorageFailed` - If the pending state cannot be stored,
+    ///   which pins nobody, or writing the new members' pins fails once it is,
+    ///   which leaves the Commit pending.
+    /// * `MlsError::StorageIntegrityFailed` - If the pin map or the identity
+    ///   record is missing or fails authentication, the map was rolled back,
+    ///   or the identity record holds another key than this client's, see
+    ///   [`MlsClient::pin_identity`].
     pub fn add_members(
         &self,
         invitees: Vec<InviteeKeyPackage>,
@@ -427,6 +472,13 @@ impl MlsGroup {
     /// the server accepts it. The server delivers it to the removed members too,
     /// which is what lets their clients see they are out.
     ///
+    /// A departing member whose proposal to remove themselves this user kept,
+    /// which only a group processed without a policy keeps, see
+    /// [`process_incoming_message`](Self::process_incoming_message), is
+    /// removed by the Commit taking that proposal, as every Commit this user
+    /// builds takes it, [`update`](Self::update) included: naming them here as
+    /// well removes them all the same.
+    ///
     /// # Arguments
     ///
     /// * `user_uuids` - The users to remove.
@@ -438,8 +490,18 @@ impl MlsGroup {
     /// # Errors
     ///
     /// * `MlsError::GroupStateTooLarge` - If the group would grow past the most a
-    ///   group may store.
+    ///   group may store. A group a client of before let a member's leaf grow
+    ///   to hundreds of kilobytes, which froze it then, stays frozen: the
+    ///   pending Commit removing them stores a copy of the tree holding that
+    ///   leaf, which leaves no room for it, and the group is to be left for a
+    ///   new one.
     /// * `MlsError::MemberNotFound` - If a UUID is not a current member.
+    /// * `MlsError::UnauthorizedChange` - As on
+    ///   [`add_members`](Self::add_members). A group a client of before let
+    ///   past the bounds may still take a Commit leaving it no further past
+    ///   its member count, its tree's width or its group context's length, see
+    ///   [`tree_bounds`]; but a tree holding a node past its bounds takes only
+    ///   a Commit removing that node's member.
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
     /// * `MlsError::ProtocolFailed` - If the list is empty (nothing is built), a
     ///   Commit is already pending, or the list names this user (leaving is
@@ -451,13 +513,16 @@ impl MlsGroup {
 
     /// Rotates this member's own key material.
     ///
-    /// Nothing about the membership changes; what changes is that any secret an
-    /// attacker may have captured stops being useful, which is the whole point
-    /// of doing it periodically. The DuckCount API stores such a Commit only
-    /// through `POST /groups/{uuid}/commits/replacement`: the creator's device
-    /// sends one there when it replaces a Commit nobody could apply and has
-    /// nobody to remove with it. `POST /groups/{uuid}/messages` refuses it, see
-    /// the module documentation on concurrent commits.
+    /// Nothing about the membership changes, but for a departing member whose
+    /// proposal to remove themselves this user kept, which the Commit takes,
+    /// removing them, as every Commit this user builds does; what changes is
+    /// that any secret an attacker may have captured stops being useful, which
+    /// is the whole point of doing it periodically. The DuckCount API stores
+    /// such a Commit only through `POST /groups/{uuid}/commits/replacement`:
+    /// the creator's device sends one there when it replaces a Commit nobody
+    /// could apply and has nobody to remove with it.
+    /// `POST /groups/{uuid}/messages` refuses it, see the module documentation
+    /// on concurrent commits.
     ///
     /// Members holding to a commit policy, see
     /// [`process_incoming_message`](Self::process_incoming_message), refuse it
@@ -470,7 +535,10 @@ impl MlsGroup {
     /// # Errors
     ///
     /// * `MlsError::GroupStateTooLarge` - If the group would grow past the most a
-    ///   group may store.
+    ///   group may store, as a group frozen before stays, see
+    ///   [`remove_members`](Self::remove_members).
+    /// * `MlsError::UnauthorizedChange` - As on
+    ///   [`remove_members`](Self::remove_members).
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
     /// * `MlsError::ProtocolFailed` - If a Commit is already pending, or the
     ///   Commit cannot be built.
@@ -532,8 +600,10 @@ impl MlsGroup {
     ///   be for the room the Commit takes, and the payload is then sent once
     ///   the Commit is applied or discarded, see [`MlsError::GroupStateTooLarge`].
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
-    /// * `MlsError::ProtocolFailed` - If proposals are pending and must be
-    ///   committed first, or encryption fails.
+    /// * `MlsError::ProtocolFailed` - If a departing member's proposal to
+    ///   remove themselves is kept, which only a group processed without a
+    ///   policy keeps, and must be committed first, with
+    ///   [`update`](Self::update) say, or encryption fails.
     /// * `MlsError::StorageFailed` - If the advanced state cannot be stored.
     pub fn encrypt_application_message(&self, payload: Vec<u8>) -> Result<Vec<u8>, MlsError> {
         self.0.encrypt_application_message(payload)
@@ -542,13 +612,15 @@ impl MlsGroup {
     /// Processes one message drained from the group's queue.
     ///
     /// An application message is read whichever member sent it. A Commit is
-    /// applied and a Proposal kept, whichever member sent them, unless
-    /// `policy` says who may change the group: its creator, whose Commits are
-    /// applied whatever they change, and any other member only to remove
-    /// exactly the departed members the server stored the Commit with. Any
-    /// other Commit is then refused, and so is every Proposal, the creator's
-    /// own included. A group whose members never change is read with
-    /// [`read_application_message`](Self::read_application_message) instead.
+    /// applied whichever member sent it, and a departing member's proposal to
+    /// remove themselves kept, unless `policy` says who may change the group:
+    /// its creator, whose Commits are applied whatever they change, and any
+    /// other member only to remove exactly the departed members the server
+    /// stored the Commit with. Any other Commit is then refused, and so is
+    /// every Proposal, the creator's own included. Every other Proposal is
+    /// refused whatever `policy`. A group whose members never change is read
+    /// with [`read_application_message`](Self::read_application_message)
+    /// instead.
     ///
     /// The members of a group the DuckCount API holds name its creator, who
     /// adds and removes members. A Commit from anybody else would add or
@@ -612,6 +684,15 @@ impl MlsGroup {
     /// names, the creator among them for anybody they seated, and another way
     /// by the rest, and the creator, waiting on it, would never replace it.
     ///
+    /// Whatever `policy`, a Commit mls-rs has taken that leaves the group's
+    /// tree or group context past the bounds every member holds them to, or
+    /// more than [`MAX_GROUP_MEMBERS`] members, and further past them than the
+    /// group was, see [`tree_bounds`], is refused too, as `UnauthorizedChange`.
+    /// A member growing their leaf past the bounds would leave nobody room to
+    /// store the Commit removing them. A Commit removing this user is not held
+    /// to the bounds. And a message longer than [`MAX_MESSAGE_LEN`] is refused
+    /// before anything is decoded from it.
+    ///
     /// A refused message stores nothing and leaves the group as it was, a
     /// Commit of this user's still pending included: the next message is
     /// processed as if it had never come.
@@ -627,8 +708,8 @@ impl MlsGroup {
     /// * `message` - The ciphertext from `GET /groups/{uuid}/messages`.
     /// * `policy` - Whose Commits are applied, by user UUIDs in canonical
     ///   hyphenated lowercase form, with the departed members the server
-    ///   stored this message with, or `None` to apply any member's, and keep
-    ///   their Proposals.
+    ///   stored this message with, or `None` to apply any member's, and keep a
+    ///   departing member's proposal to remove themselves.
     ///
     /// # Returns
     ///
@@ -640,10 +721,15 @@ impl MlsGroup {
     ///   is a Commit it does not allow, one from a member other than the
     ///   creator whose update path does not keep the leaf they had included,
     ///   a Commit from outside the group other than a member's resync of
-    ///   their own leaf, or a Proposal. Nothing is stored.
-    /// * `MlsError::InvalidMessage` - If the message cannot be parsed, or was not
-    ///   encrypted to the group, and is not a Commit from outside it where
-    ///   `policy` is given.
+    ///   their own leaf, or a Proposal; or, whatever `policy`, if it is a
+    ///   Commit leaving the group's tree or group context past their bounds,
+    ///   or more than [`MAX_GROUP_MEMBERS`] members, further than the group
+    ///   was, unless it removes this user, or a Proposal other than a
+    ///   departing member's one proposal to remove themselves. Nothing is
+    ///   stored.
+    /// * `MlsError::InvalidMessage` - If the message is longer than
+    ///   [`MAX_MESSAGE_LEN`], cannot be parsed, or was not encrypted to the
+    ///   group, and is not a Commit from outside it where `policy` is given.
     /// * `MlsError::GroupStateTooLarge` - If what the message did would grow
     ///   the group past the most a group may store. While a Commit of this
     ///   user's is pending, this can be for the room the Commit takes, and the
@@ -662,6 +748,9 @@ impl MlsGroup {
     ///   built from the GroupInfo another was is, or carrying a proposal of a
     ///   type some member does not support, as any custom one is.
     /// * `MlsError::StorageFailed` - If the resulting state cannot be stored.
+    /// * `MlsError::StorageIntegrityFailed` - If the pin map or the identity
+    ///   record is missing or fails authentication, or the map was rolled
+    ///   back.
     pub fn process_incoming_message(
         &self,
         message: Vec<u8>,
@@ -699,8 +788,9 @@ impl MlsGroup {
     ///
     /// # Errors
     ///
-    /// * `MlsError::InvalidMessage` - If the message cannot be parsed, or is
-    ///   not an application message encrypted to the group.
+    /// * `MlsError::InvalidMessage` - If the message is longer than
+    ///   [`MAX_MESSAGE_LEN`], cannot be parsed, or is not an application
+    ///   message encrypted to the group.
     /// * `MlsError::GroupStateTooLarge` - If reading the message would grow the
     ///   group past the most a group may store.
     /// * `MlsError::InvalidCredential` - If the sender's credential is malformed.
@@ -709,8 +799,9 @@ impl MlsGroup {
     ///   for an epoch too old to still be retained, or fails authentication.
     /// * `MlsError::StorageFailed` - If the sender's pin cannot be read, or the
     ///   resulting state cannot be stored.
-    /// * `MlsError::StorageIntegrityFailed` - If the sender's stored pin fails
-    ///   authentication.
+    /// * `MlsError::StorageIntegrityFailed` - If the pin map holding the
+    ///   sender's pin, or the identity record, is missing or fails
+    ///   authentication, or the map was rolled back.
     pub fn read_application_message(
         &self,
         message: Vec<u8>,

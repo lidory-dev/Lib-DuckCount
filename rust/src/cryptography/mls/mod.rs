@@ -47,7 +47,10 @@ use lidory_crypto_core::mls::{MlsProfile, storage::group_state::GroupStateLimits
 use lidory_crypto_core::signatures::suite::CIPHER_SUITE;
 
 use crate::cryptography::mls::{
-    config::{KEY_PACKAGE_LIFETIME, KEY_PACKAGE_RETENTION_AFTER_EXPIRY},
+    config::{
+        KEY_PACKAGE_LIFETIME, KEY_PACKAGE_RETENTION_AFTER_EXPIRY, LAST_RESORT_GRACE,
+        MAX_MESSAGE_LEN,
+    },
     group_id::DUCKCOUNT_GROUP_IDS,
     identity::fingerprint::FINGERPRINT_DOMAIN,
     key_package::generate_key_packages::MAX_ONE_TIME_KEY_PACKAGES_PER_PUBLICATION,
@@ -80,8 +83,8 @@ pub fn max_group_members() -> u16 {
 }
 
 /// How DuckCount's MLS clients run: its group ids and fingerprints, at most
-/// [`MAX_GROUP_MEMBERS`] members a group, and the key packages the DuckCount
-/// API takes.
+/// [`MAX_GROUP_MEMBERS`] members a group, the longest message the DuckCount
+/// API relays to one, and the key packages it takes.
 pub const DUCKCOUNT_MLS: MlsProfile = MlsProfile {
     group_ids: DUCKCOUNT_GROUP_IDS,
     fingerprint_domain: FINGERPRINT_DOMAIN,
@@ -91,7 +94,9 @@ pub const DUCKCOUNT_MLS: MlsProfile = MlsProfile {
         len_per_member: MAX_GROUP_STATE_LEN_PER_MEMBER,
         commit_room_per_member: COMMIT_ROOM_PER_MEMBER,
     },
+    max_message_len: MAX_MESSAGE_LEN,
     key_package_lifetime: KEY_PACKAGE_LIFETIME,
     key_package_retention_after_expiry: KEY_PACKAGE_RETENTION_AFTER_EXPIRY,
+    last_resort_grace: LAST_RESORT_GRACE,
     max_one_time_key_packages_per_publication: MAX_ONE_TIME_KEY_PACKAGES_PER_PUBLICATION,
 };

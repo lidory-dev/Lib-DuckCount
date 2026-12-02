@@ -28,6 +28,28 @@ pub struct WelcomeInspection {
     ///
     /// [`MlsClient::create_group`]: crate::cryptography::mls::client::MlsClient::create_group
     pub welcome_payload: Option<Vec<u8>>,
+    /// Whether the Welcome is sealed to this user's last-resort key package,
+    /// which outlives the join: until it is pruned, a copy of this device's
+    /// store and of the secret it is sealed under reads the group from the
+    /// join to this user's own first Commit in it, others' Commits healing
+    /// nothing.
+    ///
+    /// A DuckCount host sends no Commit for it. In a group the DuckCount API
+    /// holds, the one a user joins is never one they created, and its members
+    /// refuse an update from anybody but its creator, see
+    /// [`MlsGroup::update`]; a channel is read with
+    /// [`MlsGroup::read_application_message`], which refuses every Commit.
+    /// Short of a Commit of this user's own, such as a removal of the
+    /// departed, only the key package's retirement bounds the exposure, see
+    /// [`MlsClient::generate_key_packages`]. The join says it again, in
+    /// [`GroupJoin::from_last_resort`], unless it fails once the group is
+    /// stored.
+    ///
+    /// [`MlsGroup::update`]: crate::cryptography::mls::group::MlsGroup::update
+    /// [`MlsGroup::read_application_message`]: crate::cryptography::mls::group::MlsGroup::read_application_message
+    /// [`MlsClient::generate_key_packages`]: crate::cryptography::mls::client::MlsClient::generate_key_packages
+    /// [`GroupJoin::from_last_resort`]: lidory_crypto_core::mls::types::GroupJoin::from_last_resort
+    pub from_last_resort: bool,
 }
 
 /// Whose Commits a member of a group the DuckCount API holds applies, given

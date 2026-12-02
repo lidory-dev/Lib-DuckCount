@@ -4,15 +4,22 @@ use std::sync::Arc;
 
 #[cfg(doc)]
 use lidory_crypto_core::mls::invitation::validate_invitees;
+#[cfg(doc)]
+use lidory_crypto_core::mls::tree_bounds::{self, MAX_GROUP_CONTEXT_LEN, max_tree_message_len};
 use lidory_crypto_core::mls::{
     client,
     storage::MlsStore,
-    types::{GroupCreation, GroupRejoin, InviteeKeyPackage, KeyPackageBundle, VouchedMember},
+    types::{
+        GroupCreation, GroupJoin, GroupRejoin, InviteeKeyPackage, KeyPackageBundle, PinnedIdentity,
+        VouchedMember,
+    },
 };
 use lidory_crypto_core::signatures::error::MlsError;
 #[cfg(doc)]
 use lidory_crypto_core::signatures::fingerprint::safety_number;
 
+#[cfg(doc)]
+use crate::cryptography::mls::config::LAST_RESORT_GRACE;
 use crate::cryptography::mls::{
     DUCKCOUNT_MLS,
     group::MlsGroup,
@@ -51,6 +58,12 @@ impl MlsClient {
     /// every time, it is what the stored state is sealed with, so a different
     /// secret makes every existing group unreadable.
     ///
+    /// The pins are checked as the client opens, and a store holding them as
+    /// versions of lidory-crypto-core before the pin map did is migrated, one
+    /// way: those versions no longer open it. Before anything else, the host
+    /// then puts back every pin it keeps a copy of, see
+    /// [`pinned_signature_key`](Self::pinned_signature_key).
+    ///
     /// # Arguments
     ///
     /// * `user_uuid` - The user's UUID, in canonical hyphenated lowercase form.
@@ -64,9 +77,13 @@ impl MlsClient {
     /// # Errors
     ///
     /// * `MlsError::InvalidCredential` - If `user_uuid` is not a canonical UUID.
+    ///   Nothing is written.
     /// * `MlsError::StorageFailed` - If the host storage fails.
     /// * `MlsError::StorageIntegrityFailed` - If stored state fails authentication,
-    ///   which is what a wrong `secret` looks like.
+    ///   which is what a wrong `secret` looks like, or the pin map is missing
+    ///   or older than the one the identity record was written with, or a pin
+    ///   stored by a version before the pin map fails to open as it is
+    ///   migrated.
     /// * `MlsError::KeyDerivationFailed` - If deriving the sealing key fails.
     /// * `MlsError::ProtocolFailed` - If generating the signature key pair fails.
     #[uniffi::constructor]
@@ -90,7 +107,11 @@ impl MlsClient {
     /// existing peers keep recognising the user: a newly generated key would be
     /// rejected by everyone who has already pinned the old one.
     ///
-    /// Any signature key already stored locally is replaced.
+    /// Any signature key already stored locally is replaced. The pins are
+    /// checked and kept, as [`new`](Self::new) does, and the host puts back
+    /// every pin it keeps a copy of before anything else, see
+    /// [`pinned_signature_key`](Self::pinned_signature_key): after a log-out,
+    /// that copy is all there is of them.
     ///
     /// # Arguments
     ///
@@ -108,7 +129,13 @@ impl MlsClient {
     /// # Errors
     ///
     /// * `MlsError::InvalidCredential` - If `user_uuid` is not a canonical UUID.
+    ///   Nothing is written.
     /// * `MlsError::StorageFailed` - If the host storage fails.
+    /// * `MlsError::StorageIntegrityFailed` - If stored state fails
+    ///   authentication, the identity record already stored included, or the
+    ///   pin map is missing or older than the one that record was written
+    ///   with, or a pin stored by a version before the pin map fails to open
+    ///   as it is migrated.
     /// * `MlsError::KeyDerivationFailed` - If deriving the sealing key fails.
     #[uniffi::constructor]
     pub fn restore(
@@ -234,11 +261,26 @@ impl MlsClient {
     }
 
     /// Generates key packages to publish so peers can add this user to groups
-    /// while they are offline.
+    /// while they are offline, and retires every last-resort key package
+    /// generated before.
     ///
     /// See
     /// [`generate_key_packages`](lidory_crypto_core::mls::key_package::generate_key_packages::generate_key_packages)
     /// for what the bundle contains and how often to republish.
+    ///
+    /// A retired key package still opens a Welcome for [`LAST_RESORT_GRACE`]
+    /// from this call, then the first
+    /// [`prune_key_packages`](Self::prune_key_packages) deletes its secrets.
+    /// The grace runs from this call, not from the publication, while the
+    /// server keeps handing out the last-resort key package it holds until the
+    /// bundle replaces it. So the host publishes the whole bundle right away,
+    /// its last-resort key package replacing the server's even when only
+    /// one-time ones were wanted, and generates another soon if the
+    /// publication fails: every day before one is published comes off the
+    /// time a Welcome sealed to the server's has to arrive.
+    ///
+    /// Every last-resort key package the store holds is retired, whoever's it
+    /// is: each user has a store of their own.
     ///
     /// # Arguments
     ///
@@ -250,9 +292,20 @@ impl MlsClient {
     ///
     /// # Errors
     ///
+    /// On any error, publish nothing and call it again: what it generated
+    /// before failing stays stored, unpublished, and the next call retires
+    /// it.
+    ///
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
-    /// * `MlsError::ProtocolFailed` - If key package generation fails.
-    /// * `MlsError::StorageFailed` - If the generated secrets cannot be stored.
+    /// * `MlsError::ProtocolFailed` - If generating the key packages, or
+    ///   reading back the last-resort one, fails.
+    /// * `MlsError::InvalidKeyPackage` - If the last-resort extension cannot be
+    ///   encoded, the last-resort key package generated holds no reference, or
+    ///   a retired record cannot be encoded again.
+    /// * `MlsError::StorageFailed` - If the generated secrets cannot be stored,
+    ///   or the older last-resort ones retired.
+    /// * `MlsError::StorageIntegrityFailed` - If a record cannot be sealed, or
+    ///   a stored record opens but holds no key package.
     pub fn generate_key_packages(&self, one_time_count: u32) -> Result<KeyPackageBundle, MlsError> {
         self.0.generate_key_packages(one_time_count)
     }
@@ -260,15 +313,24 @@ impl MlsClient {
     /// Deletes the secrets of the key packages that expired long enough ago
     /// that no Welcome can still need them, and returns how many went.
     ///
-    /// The records of the deleted groups go too once every key package held
-    /// when they were deleted is pruned: no Welcome this device was joined from
-    /// can be opened again, so none can put such a group back at an epoch this
-    /// device held, see [`delete_group`](Self::delete_group). A Welcome adding
-    /// this device back to one of them, for a later epoch, is joined before as
-    /// after.
+    /// The records of the deleted groups go too, never before every key
+    /// package held when they were deleted is pruned: once the latest
+    /// expiration those had at the deletion is past the retention, well after
+    /// any of them retired since has gone. No Welcome this device was joined
+    /// from can be opened again by then, so none can put such a group back at
+    /// an epoch this device held, see [`delete_group`](Self::delete_group). A
+    /// Welcome adding this device back to one of them, for a later epoch, is
+    /// joined before as after.
     ///
-    /// Call it after publishing, which is when they pile up, and only once
-    /// nothing waiting for the user on the server is left unread. See
+    /// A last-resort key package goes as well at the first call once
+    /// [`LAST_RESORT_GRACE`] has passed since a newer one was generated, see
+    /// [`generate_key_packages`](Self::generate_key_packages).
+    ///
+    /// Call it at startup and daily, as well as after publishing, which is
+    /// when they pile up, each time only once nothing waiting for the user on
+    /// the server is left unread: called after publishing alone, it reaches a
+    /// retired last-resort key package only at the publication after its
+    /// grace. See
     /// [`KEY_PACKAGE_RETENTION_AFTER_EXPIRY`](crate::cryptography::mls::config::KEY_PACKAGE_RETENTION_AFTER_EXPIRY)
     /// for how long an expired key package is kept, and why.
     ///
@@ -290,7 +352,10 @@ impl MlsClient {
     ///
     /// The group exists locally as soon as this returns. If the server rejects
     /// the request, call [`delete_group`](Self::delete_group) to discard it.
-    /// Each invitee's signature key is pinned to them either way.
+    /// Each invitee's signature key is pinned to them either way, once the
+    /// group is stored, and those nothing was pinned for before are named in
+    /// [`GroupCreation::newly_pinned_user_uuids`], which the host adds to its
+    /// copy of every pin, see [`pinned_signature_key`](Self::pinned_signature_key).
     ///
     /// `welcome_payload` is how the host hands the invitees what they need
     /// beside the group itself, such as the keys to its members' profiles. It
@@ -311,11 +376,14 @@ impl MlsClient {
     ///   minted it for this user, or `None` for a group it holds none for: a
     ///   direct channel or a contact request.
     /// * `invitees` - The user UUID and fetched key package of each invitee.
-    /// * `welcome_payload` - What to hand the invitees, if anything.
+    /// * `welcome_payload` - What to hand the invitees, if anything. The
+    ///   Welcome carrying it is held to [`max_tree_message_len`] of
+    ///   [`MAX_GROUP_MEMBERS`], as every invitee holds it.
     ///
     /// # Returns
     ///
-    /// * `Result<GroupCreation, MlsError>` - The new group's id and the Welcome.
+    /// * `Result<GroupCreation, MlsError>` - The new group's id, the Welcome,
+    ///   and the invitees pinned just now.
     ///
     /// # Errors
     ///
@@ -324,14 +392,27 @@ impl MlsClient {
     /// * `MlsError::GroupStateTooLarge` - If the group would grow past the most a
     ///   group may store.
     /// * `MlsError::UnusableKeyPackages` - Naming every invitee whose key
-    ///   package cannot be used, see [`validate_invitees`]. Nothing is done.
+    ///   package cannot be used, see [`validate_invitees`], one past the bounds
+    ///   of [`tree_bounds`] included. Nothing is done.
     /// * `MlsError::IdentityKeyMismatch` - If an invitee's signature key differs
     ///   from the one pinned for them.
     /// * `MlsError::UnmatchedWelcome` - If an invitee has no secret in the Welcome.
+    /// * `MlsError::UnauthorizedChange` - If the group's tree or group context
+    ///   would be past the bounds every member holds them to, see
+    ///   [`tree_bounds`], which key packages within theirs never take it past.
+    ///   Nothing is done.
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
-    /// * `MlsError::ProtocolFailed` - If `invitees` is empty (nothing is done),
-    ///   or the group or commit cannot be built.
-    /// * `MlsError::StorageFailed` - If the new group cannot be stored.
+    /// * `MlsError::ProtocolFailed` - If `invitees` is empty, or the Welcome
+    ///   would be longer than [`max_tree_message_len`] allows, which no invitee
+    ///   joins from (nothing is done in either), or the group or commit cannot
+    ///   be built.
+    /// * `MlsError::StorageFailed` - If the new group cannot be stored, which
+    ///   pins nobody, or writing the invitees' pins fails once it is, which
+    ///   leaves the group stored under an id the host is not told.
+    /// * `MlsError::StorageIntegrityFailed` - If the pin map or the identity
+    ///   record is missing or fails authentication, the map was rolled back,
+    ///   or the identity record holds another key than this client's, see
+    ///   [`pin_identity`](Self::pin_identity).
     pub fn create_group(
         &self,
         group_uuid: Option<String>,
@@ -350,9 +431,10 @@ impl MlsClient {
     /// It runs every check [`join_group`](Self::join_group) runs before it
     /// stores the group but the one against the members the host expects,
     /// which is what this tells it instead: who wrote the Welcome, who else is
-    /// in the group, and what was handed with it. It stores nothing, pins
+    /// in the group, what was handed with it, and whether the Welcome is
+    /// sealed to this user's last-resort key package. It stores nothing, pins
     /// nobody and spends no key package, so the Welcome joins afterwards all
-    /// the same.
+    /// the same. Once it has, this refuses it.
     ///
     /// It exists for a host that decides whether to trust a Welcome from what
     /// the Welcome itself says, its committer and its payload. That decision
@@ -385,12 +467,12 @@ impl MlsClient {
     /// # Returns
     ///
     /// * `Result<WelcomeInspection, MlsError>` - Who wrote the Welcome, the
-    ///   other members, and what was handed with it.
+    ///   other members, what was handed with it, and whether it is sealed to a
+    ///   last-resort key package.
     ///
     /// # Errors
     ///
-    /// * `MlsError::TooManyMembers` - If the group holds more than
-    ///   [`MAX_GROUP_MEMBERS`] members.
+    /// * `MlsError::TooManyMembers` - As on [`join_group`](Self::join_group).
     /// * `MlsError::InvalidMessage` - As on [`join_group`](Self::join_group).
     /// * `MlsError::UnexpectedGroupId` - As on [`join_group`](Self::join_group).
     /// * `MlsError::IdentityKeyMismatch` - If a member's signature key differs
@@ -401,6 +483,9 @@ impl MlsClient {
     /// * `MlsError::ProtocolFailed` - If the Welcome is not addressed to this
     ///   user, or its one-time key package has already been used.
     /// * `MlsError::StorageFailed` - If the host storage fails.
+    /// * `MlsError::StorageIntegrityFailed` - If the pin map or the identity
+    ///   record is missing or fails authentication, or the map was rolled
+    ///   back.
     pub fn inspect_welcome(
         &self,
         welcome: Vec<u8>,
@@ -414,6 +499,7 @@ impl MlsClient {
             committer_user_uuid: contents.committer_user_uuid,
             member_uuids: contents.member_uuids,
             welcome_payload: welcome_payload(&contents.group_info_extensions),
+            from_last_resort: contents.from_last_resort,
         })
     }
 
@@ -432,14 +518,25 @@ impl MlsClient {
     /// removal yet, is still in the tree but gone from the list.
     ///
     /// The members are checked against the keys already pinned for them, and
-    /// only pinned when `pin_members` says the host already trusts them. A
-    /// Welcome read to find out who sent it, and then refused, must not decide
-    /// who anybody is: the host pins those with [`MlsGroup::pin_members`] once
-    /// it trusts them, or, in a group the DuckCount API holds, any one of them
-    /// with [`MlsGroup::pin_member`], on the word of its creator.
+    /// only pinned when `pin_members` says the host already trusts them, once
+    /// the group is stored. A Welcome read to find out who sent it, and then
+    /// refused, must not decide who anybody is: the host pins those with
+    /// [`MlsGroup::pin_members`] once it trusts them, or, in a group the
+    /// DuckCount API holds, any one of them with [`MlsGroup::pin_member`], on
+    /// the word of its creator. Those nothing was pinned for before are named
+    /// in [`GroupJoin::newly_pinned_user_uuids`], which the host adds to its
+    /// copy of every pin, see [`pinned_signature_key`](Self::pinned_signature_key).
+    ///
+    /// Whether the Welcome was sealed to this user's last-resort key package
+    /// the join returns in [`GroupJoin::from_last_resort`], as
+    /// [`inspect_welcome`](Self::inspect_welcome) does before it, see
+    /// [`WelcomeInspection::from_last_resort`].
     ///
     /// A Welcome for a group of more than [`MAX_GROUP_MEMBERS`] members is
     /// refused as well, whoever wrote it, before anything is stored or pinned.
+    /// So is one whose tree is past the bounds every member holds a tree to,
+    /// see [`tree_bounds`], before its tree is decoded whole and anybody in it
+    /// is checked against a pin.
     ///
     /// So is one for any group but the one the host expects, before anything
     /// looks the group up: its id has to be the one derived for
@@ -493,16 +590,22 @@ impl MlsClient {
     ///
     /// # Returns
     ///
-    /// * `Result<Vec<u8>, MlsError>` - The MLS group id of the joined group.
+    /// * `Result<GroupJoin, MlsError>` - The MLS group id of the joined group,
+    ///   the members pinned just now, and whether the Welcome was sealed to a
+    ///   last-resort key package.
     ///
     /// # Errors
     ///
     /// * `MlsError::TooManyMembers` - If the group holds more than
-    ///   [`MAX_GROUP_MEMBERS`] members.
+    ///   [`MAX_GROUP_MEMBERS`] members, or its tree spreads over more nodes
+    ///   than a group of that many does.
     /// * `MlsError::GroupStateTooLarge` - If the group would grow past the most a
     ///   group may store.
-    /// * `MlsError::InvalidMessage` - If the Welcome cannot be parsed, or puts
-    ///   the group at an epoch past 2^32 - 1, which no real group reaches.
+    /// * `MlsError::InvalidMessage` - If the Welcome is longer than
+    ///   [`max_tree_message_len`] allows for [`MAX_GROUP_MEMBERS`] members,
+    ///   cannot be parsed, carries a tree past its bounds or a group context
+    ///   past [`MAX_GROUP_CONTEXT_LEN`], see [`tree_bounds`], or puts the group
+    ///   at an epoch past 2^32 - 1, which no real group reaches.
     /// * `MlsError::UnexpectedGroupId` - If the group's id is not the one
     ///   derived for `expected_group_uuid`.
     /// * `MlsError::IdentityKeyMismatch` - If a member's signature key differs
@@ -516,14 +619,24 @@ impl MlsClient {
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
     /// * `MlsError::ProtocolFailed` - If the Welcome is not addressed to this
     ///   user, or its one-time key package has already been used.
-    /// * `MlsError::StorageFailed` - If the joined group cannot be stored.
+    /// * `MlsError::StorageFailed` - If the joined group cannot be stored,
+    ///   which pins nobody, or writing the pins fails once it is. The group is
+    ///   then joined and its Welcome spent: a retry fails with
+    ///   `ProtocolFailed` for a Welcome sealed to a one-time key package, and
+    ///   with `GroupAlreadyJoined` for one sealed to a last-resort key
+    ///   package. The host loads the group under the id derived for it, see
+    ///   [`group_id`], and pins its members with [`MlsGroup::pin_members`].
+    /// * `MlsError::StorageIntegrityFailed` - If the pin map or the identity
+    ///   record is missing or fails authentication, the map was rolled back,
+    ///   or the identity record holds another key than this client's, see
+    ///   [`pin_identity`](Self::pin_identity).
     pub fn join_group(
         &self,
         welcome: Vec<u8>,
         expected_group_uuid: Option<String>,
         expected_members: Vec<String>,
         pin_members: bool,
-    ) -> Result<Vec<u8>, MlsError> {
+    ) -> Result<GroupJoin, MlsError> {
         self.0
             .join_group(welcome, expected_group_uuid, expected_members, pin_members)
     }
@@ -560,9 +673,51 @@ impl MlsClient {
     /// * its group id has to be the one derived for `expected_group_uuid`, see
     ///   [`group_id`], and its epoch `expected_epoch`, the one the server
     ///   lists the group in, and stores the next Commit for;
+    /// * its epoch can be no earlier than `min_epoch`, nor than the floor the
+    ///   record of the group's deletion holds until pruning forgets it, see
+    ///   [`delete_group`](Self::delete_group): the epoch this device deleted it
+    ///   at, or, where a rejoin deleted the state an earlier one left, the one
+    ///   before. Where this device holds state of the group, the floor is the
+    ///   epoch before that state's, or the record's where that is later;
+    /// * neither its signer nor anybody its tree holds may be among
+    ///   `removed_members`;
     /// * its tree has to hold this user and exactly `expected_members`, at
     ///   most [`MAX_GROUP_MEMBERS`] in all, and hold this user under the
     ///   signature key this device holds: the leaf the Commit removes.
+    ///
+    /// A signer this device trusts vouches for who signed, not for when, nor
+    /// for what. A member removed keeps the key pinned for them and the state
+    /// they held, and the server can list the group in any epoch, with the
+    /// members it had then. The floor refuses a GroupInfo of an epoch that
+    /// ended, replayed, whoever signed it, and `removed_members` one a removed
+    /// member signed for an epoch of their own making. And any user pinned on
+    /// this device or vouched for can make up a group of their own under the
+    /// group's UUID, holding this user from a key package of theirs, and sign
+    /// its GroupInfo. Members past the epoch refuse the Commit, but the server
+    /// picks who receives it, and whoever made the GroupInfo takes it and
+    /// reads what this device sends. A removal made while this device was
+    /// logged out, or after it deleted the group, is caught by neither the
+    /// floor nor `removed_members`, only by confirmation.
+    ///
+    /// Until the group is confirmed, the host takes it for one somebody else
+    /// may read: it hands it none of the group's older content keys, whatever
+    /// [`GroupRejoin::is_signer_pinned`] says, and seals nothing new under the
+    /// key of the epoch it is in. In a group the DuckCount API holds, any
+    /// member may remove the departed, see [`CommitPolicy`], so a removal one
+    /// of them made may never have reached the creator, and the server can
+    /// then hold the creator in this device's fork: what they send confirms
+    /// nothing alone. The group is confirmed only once this device has read a
+    /// Commit or an application message from every member the group holds,
+    /// each pinned before the rejoin, as after a log-out the copy of every pin
+    /// the host put back pins them, see
+    /// [`pinned_signature_key`](Self::pinned_signature_key): a departed member
+    /// holds it back until somebody removes them. Whoever
+    /// made a removal is past the epoch it ended, and refuses this device's
+    /// Commit unless it is for the epoch they are in. Even that falls short
+    /// where another member, logged out across that removal too, rejoined the
+    /// same fork. A resync confirms nothing, a Commit leaving the members as
+    /// they were counting as one, nor does a pin taken from the rejoined
+    /// group, as [`MlsGroup::pin_member`] takes one: it is its signer's word.
     ///
     /// Every leaf of the tree is then checked against the key pinned for whom
     /// it names, as on a join. Nobody is pinned, as on a join that pins
@@ -582,35 +737,73 @@ impl MlsClient {
     /// [`delete_group`](Self::delete_group), and rejoins it from a GroupInfo
     /// of the epoch the server is in. A GroupInfo is for one Commit: members
     /// refuse a second built from it, its epoch gone once the first is
-    /// applied.
+    /// applied. If the server refuses the Commit for any other reason, or the
+    /// host does not know whether it took it, the host rejoins again, from a
+    /// GroupInfo of the epoch the server lists, without deleting the group: it
+    /// would hold the next rejoin to the epoch a Commit the server never took
+    /// makes. For the same reason, the host raises `min_epoch` to
+    /// [`GroupRejoin::epoch`] only once the server took the Commit.
     ///
     /// Whatever this device holds of the group already is deleted first: the
     /// state an earlier rejoin stored, whose Commit the host never sent or
     /// never recorded, and the records of epochs a write cut short left
-    /// behind. The host rejoins a group only once it holds no record of it,
-    /// so either would be an orphan of an earlier attempt, and either would
-    /// keep mls-rs from storing the group it builds. It is deleted as
-    /// [`delete_group`](Self::delete_group) deletes it, keeping the record of
-    /// the epoch it was at, once the GroupInfo has passed every check above,
-    /// and before mls-rs checks the tree against it: a GroupInfo refused then
-    /// leaves the device with neither.
+    /// behind. Either would be an orphan of an earlier attempt, and either
+    /// would keep mls-rs from storing the group it builds. It is deleted as
+    /// [`delete_group`](Self::delete_group) deletes it, once the GroupInfo has
+    /// passed every check above, and before mls-rs checks the tree against
+    /// it: a GroupInfo refused then leaves the device with neither. State held
+    /// is taken for an earlier rejoin's, at the epoch that rejoin's Commit
+    /// makes, which the server may never have taken, so a GroupInfo of the
+    /// epoch before it is taken too. A host holding the group live, rather
+    /// than state an earlier rejoin left, calls
+    /// [`delete_group`](Self::delete_group) before it rejoins: over the state
+    /// it holds, a rejoin takes a GroupInfo one epoch older than that state.
     ///
     /// [`MlsGroup::rejoin_group_info`]: crate::cryptography::mls::group::MlsGroup::rejoin_group_info
     /// [`MlsGroup::process_incoming_message`]: crate::cryptography::mls::group::MlsGroup::process_incoming_message
     /// [`MlsGroup::pin_member`]: crate::cryptography::mls::group::MlsGroup::pin_member
+    /// [`MlsGroup::members`]: crate::cryptography::mls::group::MlsGroup::members
     /// [`MlsGroup::has_pending_commit`]: crate::cryptography::mls::group::MlsGroup::has_pending_commit
     /// [`MlsGroup::content_key`]: crate::cryptography::mls::group::MlsGroup::content_key
+    /// [`CommitPolicy`]: crate::cryptography::mls::types::CommitPolicy
     ///
     /// # Arguments
     ///
     /// * `group_info` - The GroupInfo a member exported, as the server served
     ///   it.
     /// * `expected_group_uuid` - The UUID the DuckCount API holds the group
-    ///   under, in canonical hyphenated lowercase form.
+    ///   under.
     /// * `expected_epoch` - The epoch the server lists the group in.
+    /// * `min_epoch` - The last epoch the host saw the server take for the
+    ///   group, the one the last Commit it processed or applied, the join, or
+    ///   the rejoin the server took, put the group in, 0 for none. Never
+    ///   lowered, not even for a GroupInfo refused under it, and kept, with
+    ///   `removed_members` and the creator's roster, where a log-out does not
+    ///   clear it and the server cannot serve an older copy: sealed and
+    ///   versioned, in the device's keychain or keystore, or in a backup the
+    ///   server cannot roll back. The vault, which the server holds, is no
+    ///   such backup unless its versions are checked against something the
+    ///   server cannot roll back: a copy the server rolls back to before a
+    ///   removal lets through a GroupInfo that removal ended, which only
+    ///   confirmation then catches.
     /// * `expected_members` - The UUIDs of every member of the group other
     ///   than this user, as its tree holds them: the members the server
     ///   lists, and the departed ones whose removal nobody has committed yet.
+    ///   For the creator's own rejoin, the roster their host recorded
+    ///   instead, which goes stale across a log-out in which another member
+    ///   removed somebody departed: their rejoin then fails with
+    ///   `MlsError::UnexpectedMembers` from every GroupInfo until their host
+    ///   learns of the removal from something other than the server's list.
+    /// * `removed_members` - The UUIDs of every member the host saw removed
+    ///   from the group and has not seen added back since, kept with
+    ///   `min_epoch`. A member's removal shows as a Commit after which they are
+    ///   no longer among [`MlsGroup::members`], and their addition as one after
+    ///   which they are among them again: a Commit the host processed or
+    ///   applied in the group, never the server's list or a GroupInfo it
+    ///   serves. A member added back while this device was logged out stays
+    ///   among them, and the rejoin fails until the host learns of it so:
+    ///   with `MlsError::UntrustedGroupInfo` from a GroupInfo they signed,
+    ///   `MlsError::UnexpectedMembers` from any other.
     /// * `vouched_members` - The members the host recorded for this group
     ///   while it held it, each under the signature key its tree held for
     ///   them: whom a GroupInfo is taken from besides those pinned, and, for
@@ -619,6 +812,8 @@ impl MlsClient {
     ///   this, can add nothing to it by vouching for it but the members added
     ///   since the host last recorded them.
     ///
+    /// Every UUID in canonical hyphenated lowercase form.
+    ///
     /// # Returns
     ///
     /// * `Result<GroupRejoin, MlsError>` - The group's id, the Commit, and the
@@ -626,47 +821,64 @@ impl MlsClient {
     ///
     /// # Errors
     ///
-    /// * `MlsError::InvalidMessage` - If `group_info` cannot be parsed, is not
-    ///   a GroupInfo, carries no ratchet tree or no key to build an external
-    ///   commit with, as one [`MlsGroup::rejoin_group_info`] exports always
-    ///   does, or is for an epoch other than `expected_epoch`, or past
-    ///   2^32 - 1, which no real group reaches. Nothing is deleted.
+    /// * `MlsError::InvalidMessage` - If `group_info` is longer than
+    ///   [`max_tree_message_len`] allows for [`MAX_GROUP_MEMBERS`] members,
+    ///   cannot be parsed, is not a GroupInfo, carries no ratchet tree or no
+    ///   key to build an external commit with, as one
+    ///   [`MlsGroup::rejoin_group_info`] exports always does, carries a tree
+    ///   past its bounds, see [`tree_bounds`], or a group context past
+    ///   [`MAX_GROUP_CONTEXT_LEN`], or is for an epoch other than
+    ///   `expected_epoch`, or below the floor above, or past 2^32 - 1, which
+    ///   no real group reaches. Nothing is deleted.
     /// * `MlsError::UnexpectedGroupId` - If the group's id is not the one
     ///   derived for `expected_group_uuid`. Nothing is deleted.
     /// * `MlsError::TooManyMembers` - If the tree holds more than
-    ///   [`MAX_GROUP_MEMBERS`] members. Nothing is deleted.
-    /// * `MlsError::UntrustedGroupInfo` - If the GroupInfo's signer is neither
-    ///   this user under their own signature key, nor a member under the key
-    ///   pinned for them, nor one no key is pinned for under the key
-    ///   `vouched_members` holds for them, or its signature does not hold, or
-    ///   a member no key is pinned for holds another key in its tree than the
-    ///   one `vouched_members` holds for them. Nothing is deleted, and another
-    ///   member's GroupInfo may be taken.
-    /// * `MlsError::UnexpectedMembers` - If the tree's members are not this
-    ///   user and exactly `expected_members`, or hold this user under another
-    ///   signature key than this device's. Nothing is deleted.
+    ///   [`MAX_GROUP_MEMBERS`] members, or spreads over more nodes than a
+    ///   group of that many does. Nothing is deleted.
+    /// * `MlsError::UntrustedGroupInfo` - If the GroupInfo's signer is among
+    ///   `removed_members`, or is neither this user under their own signature
+    ///   key, nor a member under the key pinned for them, nor one no key is
+    ///   pinned for under the key `vouched_members` holds for them, or its
+    ///   signature does not hold, or a member no key is pinned for holds
+    ///   another key in its tree than the one `vouched_members` holds for
+    ///   them. Nothing is deleted, and another member's GroupInfo may be
+    ///   taken.
+    /// * `MlsError::UnexpectedMembers` - If the tree holds anybody among
+    ///   `removed_members`, or its members are not this user and exactly
+    ///   `expected_members`, or hold this user under another signature key
+    ///   than this device's. Nothing is deleted.
     /// * `MlsError::IdentityKeyMismatch` - If a member's signature key differs
     ///   from the one pinned for them.
-    /// * `MlsError::InvalidCredential` - If a member's credential is malformed.
+    /// * `MlsError::InvalidCredential` - If a UUID in `expected_members`,
+    ///   `removed_members` or `vouched_members` is not in canonical form,
+    ///   nothing being deleted then, or a member's credential is malformed.
     /// * `MlsError::GroupStateTooLarge` - If the group would grow past the most
     ///   a group may store. Nothing is stored.
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
     /// * `MlsError::ProtocolFailed` - If the tree does not match the
     ///   GroupInfo, or the Commit cannot be built.
     /// * `MlsError::StorageFailed` - If the host storage fails.
+    /// * `MlsError::StorageIntegrityFailed` - If the pin map or the identity
+    ///   record is missing or fails authentication, or the map was rolled
+    ///   back.
+    #[allow(clippy::too_many_arguments)]
     pub fn rejoin_group(
         &self,
         group_info: Vec<u8>,
         expected_group_uuid: String,
         expected_epoch: u64,
+        min_epoch: u64,
         expected_members: Vec<String>,
+        removed_members: Vec<String>,
         vouched_members: Vec<VouchedMember>,
     ) -> Result<GroupRejoin, MlsError> {
         self.0.rejoin_group(
             group_info,
             expected_group_uuid,
             expected_epoch,
+            min_epoch,
             expected_members,
+            removed_members,
             vouched_members,
         )
     }
@@ -697,9 +909,16 @@ impl MlsClient {
     /// a group creation was rejected by the server. Nothing else removes group
     /// secrets: MLS keeps them even after the local member is removed.
     ///
-    /// The epoch the group is at is kept, so that every Welcome it was joined
-    /// from stays refused, while a later one adding this user back to it can
-    /// be joined, see [`join_group`](Self::join_group). A group whose stored
+    /// A last-resort key package the group was joined from stays: with a copy
+    /// of this device's store and of the secret it is sealed under, and the
+    /// Welcomes and Commits the server relayed, it rebuilds the group from the
+    /// join to this user's own first Commit in it until it is pruned, see
+    /// [`generate_key_packages`](Self::generate_key_packages).
+    ///
+    /// The epoch the group is at is kept, or the later one the record of an
+    /// earlier deletion holds, so that every Welcome it was joined from stays
+    /// refused, while a later one adding this user back to it can be joined,
+    /// see [`join_group`](Self::join_group). A group whose stored
     /// state no longer opens is deleted too, every Welcome to it refused until
     /// [`prune_key_packages`](Self::prune_key_packages) forgets it. A group
     /// this device does not hold, deleted already or never joined, is left as
@@ -740,8 +959,12 @@ impl MlsClient {
     ///
     /// # Errors
     ///
+    /// * `MlsError::InvalidCredential` - If `peer_user_uuid` is not a canonical
+    ///   UUID.
     /// * `MlsError::StorageFailed` - If the host storage fails.
-    /// * `MlsError::StorageIntegrityFailed` - If the stored pin fails authentication.
+    /// * `MlsError::StorageIntegrityFailed` - If the pin map or the identity
+    ///   record is missing or fails authentication, or the map was rolled
+    ///   back.
     pub fn safety_number(&self, peer_user_uuid: String) -> Result<Option<String>, MlsError> {
         self.0.safety_number(peer_user_uuid)
     }
@@ -749,37 +972,144 @@ impl MlsClient {
     /// The signature key pinned for another user, if they have been seen.
     ///
     /// Pins live in the host's store, which on a device is the app's database,
-    /// and a log-out empties it. The signature key pair itself survives, backed
-    /// up by the host and restored through [`MlsClient::restore`], but the pins
-    /// do not, and a client that has forgotten them trusts the next key package
-    /// the server serves for each peer. Handing the pins out lets the host keep
-    /// them wherever it keeps the rest of what must outlive the device, and put
-    /// them back with [`MlsClient::pin_identity`] before anything is sent.
+    /// and a log-out empties it. The signature key pair itself survives,
+    /// backed up in the vault and restored through [`MlsClient::restore`], but
+    /// the pins do not, and a client that has forgotten them trusts the next
+    /// key package the server serves for each peer. The store can also be
+    /// rolled back as a whole, to an older copy of it, or lose its identity
+    /// record with its pins, which nothing in it reveals.
+    ///
+    /// So the host keeps a copy of every pin outside the store, where a backup
+    /// of the device does not restore it, and with the key pair's backup in
+    /// the vault too, so that it follows the user through a log-out and to a
+    /// new device, though whoever holds that backup can roll it back:
+    ///
+    /// - It adds to it the key of every user a call names as pinned just now,
+    ///   read with this: the `newly_pinned_user_uuids` of
+    ///   [`create_group`](Self::create_group), [`join_group`](Self::join_group)
+    ///   and [`MlsGroup::add_members`], what [`MlsGroup::pin_members`] and
+    ///   [`pin_identities`](Self::pin_identities) return. One whose key its
+    ///   copy already holds lost their pin, and the host warns the user, see
+    ///   [`GroupJoin::newly_pinned_user_uuids`](lidory_crypto_core::mls::types::GroupJoin::newly_pinned_user_uuids).
+    /// - It adds the key of the user it pinned with [`MlsGroup::pin_member`]
+    ///   or [`pin_identity`](Self::pin_identity). It removes the one it cleared
+    ///   with [`clear_identity_pin`](Self::clear_identity_pin), and keeps that
+    ///   key aside, as cleared for that user, until that same key is pinned for
+    ///   them again.
+    /// - The first time it opens a client it keeps no copy for, as at the
+    ///   first open after the upgrade to the pin map, it takes its copy from
+    ///   [`pinned_identities`](Self::pinned_identities).
+    /// - Each time the process that changes pins opens the client, see
+    ///   [`pin_identity`](Self::pin_identity), before anything is sent,
+    ///   processed or pruned, it passes its whole copy to
+    ///   [`pin_identities`](Self::pin_identities), which writes what the store
+    ///   lacks, all of it or, if one user's key differs, nothing.
+    ///   `IdentityKeyMismatch` there names a user the store holds another key
+    ///   for than the copy does. If the store's key, read with this, is one the
+    ///   host keeps aside as cleared for that user, a rollback brought it back:
+    ///   the host clears that pin and pins the key its copy holds with
+    ///   [`pin_identity`](Self::pin_identity). Otherwise it warns the user
+    ///   about that contact and leaves that pin as it is. Either way it calls
+    ///   [`pin_identities`](Self::pin_identities) again, leaving out every user
+    ///   whose pin it left as it is, until a call succeeds.
+    /// - It then compares the copy with
+    ///   [`pinned_identities`](Self::pinned_identities). It clears again a pin
+    ///   its copy lacks that holds a key it keeps aside as cleared for that
+    ///   user, and adds any other pin its copy lacks as it would a user pinned
+    ///   just now: a call whose identity record failed to be written once its
+    ///   pins were leaves one.
+    ///
+    /// [`MlsGroup::add_members`]: crate::cryptography::mls::group::MlsGroup::add_members
+    /// [`MlsGroup::pin_members`]: crate::cryptography::mls::group::MlsGroup::pin_members
+    /// [`MlsGroup::pin_member`]: crate::cryptography::mls::group::MlsGroup::pin_member
+    ///
+    /// # Arguments
+    ///
+    /// * `user_uuid` - The user's UUID, in canonical hyphenated lowercase form.
+    ///
+    /// # Errors
+    ///
+    /// * `MlsError::InvalidCredential` - If `user_uuid` is not a canonical UUID.
+    /// * `MlsError::StorageFailed` - If the host storage fails.
+    /// * `MlsError::StorageIntegrityFailed` - If the pin map or the identity
+    ///   record is missing or fails authentication, or the map was rolled
+    ///   back.
+    pub fn pinned_signature_key(&self, user_uuid: String) -> Result<Option<Vec<u8>>, MlsError> {
+        self.0.pinned_signature_key(user_uuid)
+    }
+
+    /// Every signature key pinned, by user UUID in order.
+    ///
+    /// What the host compares the copy it keeps of every pin with, see
+    /// [`pinned_signature_key`](Self::pinned_signature_key).
     ///
     /// # Errors
     ///
     /// * `MlsError::StorageFailed` - If the host storage fails.
-    /// * `MlsError::StorageIntegrityFailed` - If the stored pin fails authentication.
-    pub fn pinned_signature_key(&self, user_uuid: String) -> Result<Option<Vec<u8>>, MlsError> {
-        self.0.pinned_signature_key(user_uuid)
+    /// * `MlsError::StorageIntegrityFailed` - If the pin map or the identity
+    ///   record is missing or fails authentication, or the map was rolled
+    ///   back.
+    pub fn pinned_identities(&self) -> Result<Vec<PinnedIdentity>, MlsError> {
+        self.0.pinned_identities()
     }
 
     /// Pins `signature_key` to `user_uuid`, unless a different one is already
     /// pinned.
     ///
-    /// For putting back pins the host kept, see
-    /// [`MlsClient::pinned_signature_key`]. It refuses rather than overwrites:
-    /// a restored pin disagreeing with one this client already holds is the
-    /// same event pinning exists to report, and the fact that one of the two
-    /// came from a backup makes it no less worth reporting.
+    /// For putting back one pin the host kept; for every pin it kept, see
+    /// [`pin_identities`](Self::pin_identities). It refuses rather than
+    /// overwrites: a restored pin disagreeing with one this client already
+    /// holds is the same event pinning exists to report, and the fact that
+    /// one of the two came from a backup makes it no less worth reporting.
+    ///
+    /// Pins change under a lock one process holds: a host opening the client
+    /// in a second process, an app extension say, does so only once the first
+    /// open has returned, and makes every restore, and every call that can pin
+    /// or clear a pin, from one process only, putting back its copy of every
+    /// pin included. Two processes changing pins at once can drop each
+    /// other's pins without any error.
+    ///
+    /// # Arguments
+    ///
+    /// * `user_uuid` - The user's UUID, in canonical hyphenated lowercase form.
+    /// * `signature_key` - The signature public key to pin to them.
     ///
     /// # Errors
     ///
+    /// * `MlsError::InvalidCredential` - If `user_uuid` is not a canonical UUID.
     /// * `MlsError::IdentityKeyMismatch` - If a different key is already pinned.
     /// * `MlsError::StorageFailed` - If the host storage fails.
-    /// * `MlsError::StorageIntegrityFailed` - If a stored pin fails authentication.
+    /// * `MlsError::StorageIntegrityFailed` - If the pin map or the identity
+    ///   record is missing or fails authentication, the map was rolled back,
+    ///   or the identity record holds another key than this client's, as once
+    ///   another client on the same store [`restore`](Self::restore)d another.
     pub fn pin_identity(&self, user_uuid: String, signature_key: Vec<u8>) -> Result<(), MlsError> {
         self.0.pin_identity(user_uuid, signature_key)
+    }
+
+    /// Pins each key to its user, as [`pin_identity`](Self::pin_identity)
+    /// does, in one write: all of them or, if one has another key pinned,
+    /// none. Nothing is written when every one of them is pinned already.
+    ///
+    /// This is how the host puts back the pins it keeps each time it opens
+    /// the client, see [`pinned_signature_key`](Self::pinned_signature_key).
+    ///
+    /// # Returns
+    ///
+    /// * `Result<Vec<String>, MlsError>` - The UUIDs nothing was pinned for
+    ///   until now, in the order given: pins the store had lost.
+    ///
+    /// # Errors
+    ///
+    /// * `MlsError::InvalidCredential` - If a UUID is not a canonical UUID.
+    ///   Nobody is pinned.
+    /// * `MlsError::IdentityKeyMismatch` - If a different key is already
+    ///   pinned for one of them, whom it names. Nobody is pinned.
+    /// * `MlsError::StorageFailed` - If the host storage fails.
+    /// * `MlsError::StorageIntegrityFailed` - As for
+    ///   [`pin_identity`](Self::pin_identity).
+    pub fn pin_identities(&self, identities: Vec<PinnedIdentity>) -> Result<Vec<String>, MlsError> {
+        self.0.pin_identities(identities)
     }
 
     /// Forgets the signature key pinned for a user, so the next one they are
@@ -794,9 +1124,26 @@ impl MlsClient {
     /// pinning to no protection at all. The key pinned next is theirs to verify
     /// again, with [`safety_number`](Self::safety_number).
     ///
+    /// A store rolled back as a whole, to an older copy of it, brings back the
+    /// pin this cleared, and nothing in the store tells. The host removes the
+    /// pin from the copy it keeps of every pin and keeps the key it cleared
+    /// aside, to clear it again should a rollback bring it back, until that
+    /// same key is pinned for that user again, see
+    /// [`pinned_signature_key`](Self::pinned_signature_key).
+    ///
+    /// Pins change under a lock one process holds, see
+    /// [`pin_identity`](Self::pin_identity).
+    ///
+    /// # Arguments
+    ///
+    /// * `user_uuid` - The user's UUID, in canonical hyphenated lowercase form.
+    ///
     /// # Errors
     ///
+    /// * `MlsError::InvalidCredential` - If `user_uuid` is not a canonical UUID.
     /// * `MlsError::StorageFailed` - If the host storage fails.
+    /// * `MlsError::StorageIntegrityFailed` - As for
+    ///   [`pin_identity`](Self::pin_identity).
     pub fn clear_identity_pin(&self, user_uuid: String) -> Result<(), MlsError> {
         self.0.clear_identity_pin(user_uuid)
     }

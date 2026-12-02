@@ -18,6 +18,7 @@ mod tests {
     use base64::prelude::BASE64_STANDARD;
     use lidory_crypto_core::mls::config::mls_rules;
     use lidory_crypto_core::mls::storage::{MlsNamespace, MlsStore, MlsStoreError};
+    use lidory_crypto_core::mls::tree_bounds::max_tree_message_len;
     use lidory_crypto_core::mls::types::InviteeKeyPackage;
     use lidory_crypto_core::signatures::suite::{CIPHER_SUITE, crypto_provider};
     use mls_rs::identity::SigningIdentity;
@@ -26,8 +27,8 @@ mod tests {
     use serde_json::{Map, Value, json};
     use uuid::Uuid;
 
-    use crate::cryptography::mls::MAX_GROUP_MEMBERS;
     use crate::cryptography::mls::client::MlsClient;
+    use crate::cryptography::mls::{DUCKCOUNT_MLS, MAX_GROUP_MEMBERS};
 
     // The DuckCount API's caps, each the most characters the field may hold as
     // it sits in the request's JSON, Base64 or the envelope's own JSON. They
@@ -195,6 +196,35 @@ mod tests {
         BASE64_STANDARD.encode(bytes).len()
     }
 
+    /// The most bytes a Base64 field of `length` characters decodes to.
+    fn decoded_length(length: usize) -> usize {
+        length / 4 * 3
+    }
+
+    /// Every group message the API takes is let through by the clients that
+    /// receive it: a Commit, Proposal or application message up to the
+    /// longest it takes, which is the length DuckCount's clients refuse past,
+    /// and a Welcome or GroupInfo up to the longest it takes, within what a
+    /// tree of [`MAX_GROUP_MEMBERS`] may hold.
+    #[test]
+    fn test_the_clients_take_every_group_message_the_api_takes() {
+        assert_eq!(
+            DUCKCOUNT_MLS.max_message_len,
+            decoded_length(MAX_COMMIT_LENGTH)
+        );
+
+        for length in [
+            MAX_GROUP_APPLICATION_MESSAGE_LENGTH,
+            MAX_DIRECT_MESSAGE_LENGTH,
+        ] {
+            assert!(decoded_length(length) <= DUCKCOUNT_MLS.max_message_len);
+        }
+
+        for length in [MAX_WELCOME_LENGTH, MAX_GROUP_INFO_LENGTH] {
+            assert!(decoded_length(length) <= max_tree_message_len(MAX_GROUP_MEMBERS));
+        }
+    }
+
     #[test]
     fn test_the_largest_message_of_each_kind_fits_the_cap_the_api_holds_it_to() {
         let creator_uuid = Uuid::new_v4().to_string();
@@ -267,7 +297,9 @@ mod tests {
                 group_info,
                 group_uuid,
                 full.epoch().unwrap(),
+                0,
                 members[1..].to_vec(),
+                Vec::new(),
                 Vec::new(),
             )
             .unwrap();

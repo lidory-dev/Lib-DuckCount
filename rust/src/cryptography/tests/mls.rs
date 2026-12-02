@@ -14,7 +14,9 @@ mod tests {
     use lidory_crypto_core::mls::storage::group_state::GroupStateLimits;
     use lidory_crypto_core::mls::storage::sealed_record::SealingKey;
     use lidory_crypto_core::mls::storage::{MlsNamespace, MlsStore, MlsStoreError};
-    use lidory_crypto_core::mls::types::{GroupRejoin, InviteeKeyPackage, ProcessedMessage};
+    use lidory_crypto_core::mls::types::{
+        GroupRejoin, InviteeKeyPackage, PinnedIdentity, ProcessedMessage,
+    };
     use lidory_crypto_core::signatures::error::MlsError;
     use lidory_crypto_core::signatures::fingerprint::safety_number;
     use lidory_crypto_core::signatures::sign_content::{self, labelled};
@@ -227,7 +229,7 @@ mod tests {
                 )
                 .unwrap();
 
-            groups.push(user.client.load_group(joined).unwrap());
+            groups.push(user.client.load_group(joined.mls_group_id).unwrap());
         }
 
         groups
@@ -318,7 +320,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        let dave_group = dave.client.load_group(dave_group_id).unwrap();
+        let dave_group = dave.client.load_group(dave_group_id.mls_group_id).unwrap();
 
         let mut expected = uuids(&[&alice, &bob, &dave]);
         expected.sort();
@@ -1057,7 +1059,7 @@ mod tests {
             .unwrap();
 
         let alice_group = alice.client.load_group(creation.mls_group_id).unwrap();
-        let bob_group = bob.client.load_group(bob_group_id).unwrap();
+        let bob_group = bob.client.load_group(bob_group_id.mls_group_id).unwrap();
 
         // Bob, not the creator, commits Carol in, handing her something else.
         let output = bob_group
@@ -1658,7 +1660,7 @@ mod tests {
         WithMallory {
             group_uuid,
             alice_group: alice.client.load_group(creation.mls_group_id).unwrap(),
-            bob_group: bob.client.load_group(joined).unwrap(),
+            bob_group: bob.client.load_group(joined.mls_group_id).unwrap(),
             mallory_uuid,
             mallory_group,
             stranger_uuids,
@@ -2216,8 +2218,10 @@ mod tests {
                     len_per_member: 12 * 1024,
                     commit_room_per_member: 9 * 1024,
                 },
+                max_message_len: 491_520,
                 key_package_lifetime: Duration::from_secs(7_776_000),
                 key_package_retention_after_expiry: Duration::from_secs(7_776_000),
+                last_resort_grace: Duration::from_secs(691_200),
                 max_one_time_key_packages_per_publication: 100,
             }
         );
@@ -2254,6 +2258,7 @@ mod tests {
             bob.client
                 .join_group(creation.welcome, None, uuids(&[&alice]), true)
                 .unwrap()
+                .mls_group_id
         };
 
         let record = |group_id: &[u8]| {
@@ -2402,10 +2407,17 @@ mod tests {
         }
     }
 
-    /// Pins what a client's own key pair and a pin are stored as, once
-    /// opened: the private key's length, as four bytes big-endian, then the
-    /// private key and the public key, under the user's UUID; and the pinned
-    /// key alone, under the pinned user's.
+    /// The key the pin map is stored under, in the identity pin namespace:
+    /// not UTF-8, so the host's store keeps raw byte keys.
+    const PIN_MAP_KEY: &[u8] = b"\xffpin-map";
+
+    /// Pins what a client's own key pair and its pins are stored as, once
+    /// opened: under the user's UUID, the record's version, the pin map's
+    /// generation, as eight bytes big-endian, the private key's length, as
+    /// four, then the private key and the public key; and under
+    /// [`PIN_MAP_KEY`], every pin in one map, its version, its generation,
+    /// its count, then each UUID, its key's length and its key, in order,
+    /// every integer big-endian.
     #[test]
     fn test_the_signer_and_a_pin_are_stored_as_known() {
         let store = TestStore::new();
@@ -2422,15 +2434,21 @@ mod tests {
         let client = known_signer(store.clone());
         let key = sealing_key(salt);
 
-        let signer = store
-            .get(MlsNamespace::Signer, SIGNER_UUID.as_bytes().to_vec())
-            .unwrap()
-            .unwrap();
+        let signer = || {
+            let sealed = store
+                .get(MlsNamespace::Signer, SIGNER_UUID.as_bytes().to_vec())
+                .unwrap()
+                .unwrap();
+
+            open_sealed(&key, 6, SIGNER_UUID.as_bytes(), &sealed)
+        };
 
         assert_eq!(
-            open_sealed(&key, 6, SIGNER_UUID.as_bytes(), &signer),
+            signer(),
             [
-                &[0, 0, 0, 64][..],
+                &[1][..],
+                &0u64.to_be_bytes(),
+                &[0, 0, 0, 64],
                 &from_hex(SIGNATURE_PRIVATE_KEY),
                 &from_hex(SIGNATURE_PUBLIC_KEY),
             ]
@@ -2438,20 +2456,40 @@ mod tests {
         );
 
         let peer_uuid = "fedcba98-7654-4321-8fed-cba987654321";
+        let other_peer_uuid = "01234567-89ab-4cde-8f01-23456789abcd";
 
         client
             .pin_identity(peer_uuid.to_string(), b"a peer's key".to_vec())
             .unwrap();
+        client
+            .pin_identity(other_peer_uuid.to_string(), b"key".to_vec())
+            .unwrap();
 
-        let pin = store
-            .get(MlsNamespace::IdentityPin, peer_uuid.as_bytes().to_vec())
+        let map = store
+            .get(MlsNamespace::IdentityPin, PIN_MAP_KEY.to_vec())
             .unwrap()
             .unwrap();
 
         assert_eq!(
-            open_sealed(&key, 4, peer_uuid.as_bytes(), &pin),
-            b"a peer's key"
+            open_sealed(&key, 4, PIN_MAP_KEY, &map),
+            [
+                &[1][..],
+                &2u64.to_be_bytes(),
+                &2u32.to_be_bytes(),
+                other_peer_uuid.as_bytes(),
+                &3u32.to_be_bytes(),
+                b"key",
+                peer_uuid.as_bytes(),
+                &12u32.to_be_bytes(),
+                b"a peer's key",
+            ]
+            .concat()
         );
+        assert_eq!(
+            store.keys(MlsNamespace::IdentityPin).unwrap(),
+            [PIN_MAP_KEY.to_vec()]
+        );
+        assert_eq!(signer()[..9], [&[1][..], &2u64.to_be_bytes()].concat());
     }
 
     #[test]
@@ -2645,7 +2683,9 @@ mod tests {
             member.rejoin_group_info().unwrap(),
             group_uuid.to_string(),
             member.epoch().unwrap(),
+            0,
             uuids(others),
+            Vec::new(),
             Vec::new(),
         )
     }
@@ -2770,7 +2810,7 @@ mod tests {
             .unwrap();
 
         let alice_group = alice.client.load_group(creation.mls_group_id).unwrap();
-        let bob_group = bob.client.load_group(joined).unwrap();
+        let bob_group = bob.client.load_group(joined.mls_group_id).unwrap();
 
         bob_group.verify_members(uuids(&[&alice, &carol])).unwrap();
 
@@ -2823,7 +2863,7 @@ mod tests {
 
         (
             inviter.client.load_group(creation.mls_group_id).unwrap(),
-            joiner.client.load_group(group_id).unwrap(),
+            joiner.client.load_group(group_id.mls_group_id).unwrap(),
         )
     }
 
@@ -2862,7 +2902,7 @@ mod tests {
 
         (
             creator.client.load_group(creation.mls_group_id).unwrap(),
-            joiner.client.load_group(group_id).unwrap(),
+            joiner.client.load_group(group_id.mls_group_id).unwrap(),
         )
     }
 
@@ -3018,7 +3058,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(joined, creation.mls_group_id);
+        assert_eq!(joined.mls_group_id, creation.mls_group_id);
     }
 
     /// A round trip through DuckCount's client of pruning: the key packages
@@ -3031,5 +3071,178 @@ mod tests {
 
         assert_eq!(bob.client.prune_key_packages().unwrap(), 0);
         assert_eq!(bob.store.count(MlsNamespace::KeyPackage), 4);
+    }
+
+    /// The key packages [`TestUser::invitation`] would hand out, the
+    /// last-resort one and a one-time one, from one publication of `user`'s.
+    fn last_resort_and_one_time(user: &TestUser) -> (InviteeKeyPackage, InviteeKeyPackage) {
+        let bundle = user.client.generate_key_packages(1).unwrap();
+
+        let invitee = |key_package: &Vec<u8>| InviteeKeyPackage {
+            user_uuid: user.uuid.clone(),
+            key_package: key_package.clone(),
+        };
+
+        (
+            invitee(&bundle.last_resort_key_package),
+            invitee(&bundle.one_time_key_packages[0]),
+        )
+    }
+
+    /// A Welcome sealed to the last-resort key package says so, as inspected
+    /// and as joined, and one sealed to a one-time key package does not; a
+    /// last-resort key package a later publication retired still opens one,
+    /// for the grace DuckCount gives it.
+    #[test]
+    fn test_a_welcome_says_whether_it_is_sealed_to_the_last_resort_key_package() {
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+
+        let (last_resort, one_time) = last_resort_and_one_time(&bob);
+
+        // Retires the last-resort key package Alice holds.
+        bob.client.generate_key_packages(0).unwrap();
+        assert_eq!(bob.client.prune_key_packages().unwrap(), 0);
+
+        for (invitee, from_last_resort) in [(last_resort, true), (one_time, false)] {
+            let creation = alice
+                .client
+                .create_group(None, vec![invitee], None)
+                .unwrap();
+
+            let inspection = bob
+                .client
+                .inspect_welcome(creation.welcome.clone(), None)
+                .unwrap();
+
+            assert_eq!(inspection.from_last_resort, from_last_resort);
+
+            let joined = bob
+                .client
+                .join_group(creation.welcome, None, uuids(&[&alice]), false)
+                .unwrap();
+
+            assert_eq!(joined.from_last_resort, from_last_resort);
+        }
+    }
+
+    /// Each call that pins names those it pinned just now, and nobody pinned
+    /// before.
+    #[test]
+    fn test_pinning_calls_name_who_they_pinned_just_now() {
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+        let carol = TestUser::new();
+
+        let group_uuid = new_group_uuid();
+
+        let creation = alice
+            .client
+            .create_group(
+                Some(group_uuid.clone()),
+                vec![bob.invitation(), carol.invitation()],
+                None,
+            )
+            .unwrap();
+
+        let mut invitees = uuids(&[&bob, &carol]);
+        invitees.sort();
+        let mut newly_pinned = creation.newly_pinned_user_uuids.clone();
+        newly_pinned.sort();
+
+        assert_eq!(newly_pinned, invitees);
+
+        bob.client
+            .pin_identity(alice.uuid.clone(), alice.client.signature_public_key())
+            .unwrap();
+
+        let joined = bob
+            .client
+            .join_group(
+                creation.welcome,
+                Some(group_uuid),
+                uuids(&[&alice, &carol]),
+                true,
+            )
+            .unwrap();
+
+        assert_eq!(joined.newly_pinned_user_uuids, uuids(&[&carol]));
+
+        let bob_group = bob.client.load_group(joined.mls_group_id).unwrap();
+
+        assert!(
+            bob_group
+                .pin_members(uuids(&[&alice, &carol]))
+                .unwrap()
+                .is_empty()
+        );
+
+        let dave = TestUser::new();
+        let alice_group = alice.client.load_group(creation.mls_group_id).unwrap();
+        let addition = alice_group
+            .add_members(vec![dave.invitation()], None)
+            .unwrap();
+
+        assert_eq!(addition.newly_pinned_user_uuids, uuids(&[&dave]));
+    }
+
+    /// `user`'s key, as pinned for them.
+    fn pinned(user: &TestUser) -> PinnedIdentity {
+        PinnedIdentity {
+            user_uuid: user.uuid.clone(),
+            signature_key: user.client.signature_public_key(),
+        }
+    }
+
+    /// `identities`, sorted by UUID, as the store lists them.
+    fn sorted(mut identities: Vec<PinnedIdentity>) -> Vec<PinnedIdentity> {
+        identities.sort_by(|a, b| a.user_uuid.cmp(&b.user_uuid));
+        identities
+    }
+
+    /// What the host copies of every pin it holds is what it puts back after
+    /// a log-out, all of it at once.
+    #[test]
+    fn test_the_pins_listed_are_the_pins_put_back() {
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+        let carol = TestUser::new();
+
+        for peer in [&bob, &carol] {
+            alice
+                .client
+                .pin_identity(peer.uuid.clone(), peer.client.signature_public_key())
+                .unwrap();
+        }
+
+        let copy = alice.client.pinned_identities().unwrap();
+
+        assert_eq!(copy, sorted(vec![pinned(&bob), pinned(&carol)]));
+
+        let signed_back_in = signed_back_in(&alice, &[]);
+
+        assert!(
+            signed_back_in
+                .client
+                .pinned_identities()
+                .unwrap()
+                .is_empty()
+        );
+
+        let mut restored = signed_back_in.client.pin_identities(copy.clone()).unwrap();
+        restored.sort();
+
+        let mut expected = uuids(&[&bob, &carol]);
+        expected.sort();
+
+        assert_eq!(restored, expected);
+        assert_eq!(signed_back_in.client.pinned_identities().unwrap(), copy);
+        assert!(
+            signed_back_in
+                .client
+                .pin_identities(copy)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
