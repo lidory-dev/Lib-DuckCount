@@ -2,6 +2,7 @@
 mod tests {
     use std::collections::HashMap;
     use std::convert::Infallible;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -3073,6 +3074,35 @@ mod tests {
         assert_eq!(bob.store.count(MlsNamespace::KeyPackage), 4);
     }
 
+    /// The id an inspection names is the one the join stores the group under,
+    /// for a group the DuckCount API holds as for a channel.
+    #[test]
+    fn test_an_inspection_names_the_id_the_join_stores_the_group_under() {
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+
+        for group_uuid in [Some(new_group_uuid()), None] {
+            let creation = alice
+                .client
+                .create_group(group_uuid.clone(), vec![bob.invitation()], None)
+                .unwrap();
+
+            let inspection = bob
+                .client
+                .inspect_welcome(creation.welcome.clone(), group_uuid.clone())
+                .unwrap();
+
+            assert_eq!(inspection.mls_group_id, creation.mls_group_id);
+
+            let joined = bob
+                .client
+                .join_group(creation.welcome, group_uuid, uuids(&[&alice]), false)
+                .unwrap();
+
+            assert_eq!(joined.mls_group_id, inspection.mls_group_id);
+        }
+    }
+
     /// The key packages [`TestUser::invitation`] would hand out, the
     /// last-resort one and a one-time one, from one publication of `user`'s.
     fn last_resort_and_one_time(user: &TestUser) -> (InviteeKeyPackage, InviteeKeyPackage) {
@@ -3124,6 +3154,103 @@ mod tests {
 
             assert_eq!(joined.from_last_resort, from_last_resort);
         }
+    }
+
+    /// An [`MlsStore`] whose writes of pins fail while `failing_pins` is set.
+    struct PinFailingStore {
+        inner: Arc<TestStore>,
+        failing_pins: AtomicBool,
+    }
+
+    impl MlsStore for PinFailingStore {
+        fn get(
+            &self,
+            namespace: MlsNamespace,
+            key: Vec<u8>,
+        ) -> Result<Option<Vec<u8>>, MlsStoreError> {
+            self.inner.get(namespace, key)
+        }
+
+        fn put(
+            &self,
+            namespace: MlsNamespace,
+            key: Vec<u8>,
+            value: Vec<u8>,
+        ) -> Result<(), MlsStoreError> {
+            if namespace == MlsNamespace::IdentityPin && self.failing_pins.load(Ordering::SeqCst) {
+                return Err(MlsStoreError::Failed("pins".to_string()));
+            }
+
+            self.inner.put(namespace, key, value)
+        }
+
+        fn delete(&self, namespace: MlsNamespace, key: Vec<u8>) -> Result<(), MlsStoreError> {
+            self.inner.delete(namespace, key)
+        }
+
+        fn keys(&self, namespace: MlsNamespace) -> Result<Vec<Vec<u8>>, MlsStoreError> {
+            self.inner.keys(namespace)
+        }
+    }
+
+    /// A join whose pins fail to be written once it stored the group is
+    /// recovered as the host does: from the id the inspection before it
+    /// named, pinning the members from there.
+    #[test]
+    fn test_a_join_failing_once_the_group_is_stored_is_recovered_from_its_inspection() {
+        let alice = TestUser::new();
+        let bob_uuid = Uuid::new_v4().to_string();
+
+        let store = Arc::new(PinFailingStore {
+            inner: TestStore::new(),
+            failing_pins: AtomicBool::new(false),
+        });
+        let bob = MlsClient::new(bob_uuid.clone(), SECRET.to_vec(), store.clone()).unwrap();
+
+        let group_uuid = new_group_uuid();
+        let invitee = InviteeKeyPackage {
+            user_uuid: bob_uuid,
+            key_package: bob.generate_key_packages(1).unwrap().one_time_key_packages[0].clone(),
+        };
+
+        let creation = alice
+            .client
+            .create_group(Some(group_uuid.clone()), vec![invitee], None)
+            .unwrap();
+
+        let inspection = bob
+            .inspect_welcome(creation.welcome.clone(), Some(group_uuid.clone()))
+            .unwrap();
+
+        store.failing_pins.store(true, Ordering::SeqCst);
+
+        let join = || {
+            bob.join_group(
+                creation.welcome.clone(),
+                Some(group_uuid.clone()),
+                inspection.member_uuids.clone(),
+                true,
+            )
+        };
+
+        assert!(matches!(join(), Err(MlsError::StorageFailed(_))));
+
+        store.failing_pins.store(false, Ordering::SeqCst);
+
+        // The Welcome is spent: its one-time key package went with the join.
+        assert!(matches!(join(), Err(MlsError::ProtocolFailed(_))));
+        assert_eq!(bob.pinned_signature_key(alice.uuid.clone()).unwrap(), None);
+
+        let group = bob.load_group(inspection.mls_group_id).unwrap();
+
+        assert_eq!(
+            group.pin_members(inspection.member_uuids).unwrap(),
+            uuids(&[&alice])
+        );
+        assert_eq!(
+            bob.pinned_signature_key(alice.uuid.clone()).unwrap(),
+            Some(alice.client.signature_public_key())
+        );
     }
 
     /// Each call that pins names those it pinned just now, and nobody pinned

@@ -28,6 +28,16 @@ pub struct WelcomeInspection {
     ///
     /// [`MlsClient::create_group`]: crate::cryptography::mls::client::MlsClient::create_group
     pub welcome_payload: Option<Vec<u8>>,
+    /// The MLS id of the group, the one derived for the UUID the host
+    /// expects, or for the nonce a channel's Welcome carries, which the
+    /// Welcome was checked to be for: what a join stores the group under.
+    ///
+    /// For a join that fails once it has stored the group, see
+    /// [`MlsClient::join_group`]: the host loads the group with it, and pins
+    /// its members from there.
+    ///
+    /// [`MlsClient::join_group`]: crate::cryptography::mls::client::MlsClient::join_group
+    pub mls_group_id: Vec<u8>,
     /// Whether the Welcome is sealed to this user's last-resort key package,
     /// which outlives the join: until it is pruned, a copy of this device's
     /// store and of the secret it is sealed under reads the group from the

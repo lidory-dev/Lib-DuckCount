@@ -431,10 +431,11 @@ impl MlsClient {
     /// It runs every check [`join_group`](Self::join_group) runs before it
     /// stores the group but the one against the members the host expects,
     /// which is what this tells it instead: who wrote the Welcome, who else is
-    /// in the group, what was handed with it, and whether the Welcome is
-    /// sealed to this user's last-resort key package. It stores nothing, pins
-    /// nobody and spends no key package, so the Welcome joins afterwards all
-    /// the same. Once it has, this refuses it.
+    /// in the group, what was handed with it, the id the group is joined
+    /// under, and whether the Welcome is sealed to this user's last-resort key
+    /// package. It stores nothing, pins nobody and spends no key package, so
+    /// the Welcome joins afterwards all the same. Once it has, this refuses
+    /// it.
     ///
     /// It exists for a host that decides whether to trust a Welcome from what
     /// the Welcome itself says, its committer and its payload. That decision
@@ -443,7 +444,9 @@ impl MlsClient {
     /// group is deleted at once: one joined only to be found wanting, or left
     /// for later, would leave its group unjoinable on this device until a
     /// later Welcome added this user to it again. Once the host trusts it, it
-    /// joins with [`WelcomeInspection::member_uuids`] as the expected members.
+    /// joins with [`WelcomeInspection::member_uuids`] as the expected members,
+    /// and keeps the inspection until the join returns, for a join it may have
+    /// to recover, see [`join_group`](Self::join_group).
     ///
     /// The group's id is checked against the one derived for
     /// `expected_group_uuid`, as on a join, so no Welcome to another group is
@@ -467,8 +470,8 @@ impl MlsClient {
     /// # Returns
     ///
     /// * `Result<WelcomeInspection, MlsError>` - Who wrote the Welcome, the
-    ///   other members, what was handed with it, and whether it is sealed to a
-    ///   last-resort key package.
+    ///   other members, what was handed with it, the group's id, and whether
+    ///   it is sealed to a last-resort key package.
     ///
     /// # Errors
     ///
@@ -491,14 +494,30 @@ impl MlsClient {
         welcome: Vec<u8>,
         expected_group_uuid: Option<String>,
     ) -> Result<WelcomeInspection, MlsError> {
+        let group_ids = DUCKCOUNT_MLS.group_ids;
+
         let contents = self
             .0
-            .inspect_welcome_contents(welcome, expected_group_uuid)?;
+            .inspect_welcome_contents(welcome, expected_group_uuid.clone())?;
+
+        // The id the Welcome was checked against, derived again: the group's
+        // own, which nothing hands back.
+        let mls_group_id = match expected_group_uuid {
+            Some(group_uuid) => group_ids.server_group_id(&group_uuid),
+            None => group_ids.nonce_group_id(
+                &contents
+                    .group_info_extensions
+                    .get(group_ids.nonce_extension)
+                    .ok_or(MlsError::UnexpectedGroupId)?
+                    .extension_data,
+            ),
+        };
 
         Ok(WelcomeInspection {
             committer_user_uuid: contents.committer_user_uuid,
             member_uuids: contents.member_uuids,
             welcome_payload: welcome_payload(&contents.group_info_extensions),
+            mls_group_id,
             from_last_resort: contents.from_last_resort,
         })
     }
@@ -624,8 +643,10 @@ impl MlsClient {
     ///   then joined and its Welcome spent: a retry fails with
     ///   `ProtocolFailed` for a Welcome sealed to a one-time key package, and
     ///   with `GroupAlreadyJoined` for one sealed to a last-resort key
-    ///   package. The host loads the group under the id derived for it, see
-    ///   [`group_id`], and pins its members with [`MlsGroup::pin_members`].
+    ///   package. The host loads the group under
+    ///   [`WelcomeInspection::mls_group_id`], from the inspection it makes
+    ///   before every join it may have to recover, and pins its members with
+    ///   [`MlsGroup::pin_members`].
     /// * `MlsError::StorageIntegrityFailed` - If the pin map or the identity
     ///   record is missing or fails authentication, the map was rolled back,
     ///   or the identity record holds another key than this client's, see
