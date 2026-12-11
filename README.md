@@ -30,7 +30,12 @@ A Rust library for **shared expense management** and **secure cryptographic util
 - **Security**: This crate uses industry-standard cryptographic algorithms and best practices for secure data handling. All sensitive data is securely stored on the server using zero-access encryption.
 - **MLS state**: MLS group state and key package secrets are persisted by the host through the `MlsStore` callback interface. Every record is sealed with AES-256-GCM under a key derived from the user's vault secret before it leaves this crate, and is bound to the slot it is stored in, so the host never holds usable group secrets. A log-out empties it: the user's signature key comes back from the vault, and each group comes back through an RFC 9420 resync, an external commit removing the leaf the user had and seating a new one under the same UUID and signature key, built from a GroupInfo another member exports on request (`MlsGroup::rejoin_group_info`, `MlsClient::rejoin_group`). Any member may rejoin, and the members of the group stay the same.
 - **Build prerequisites**: The post-quantum cipher suite comes from `aws-lc-sys`, which needs **CMake** on `PATH` to cross-compile for Android and iOS. The `bindgen` feature is enabled for those targets because AWS-LC ships no pre-generated bindings for them.
-- **lidory-crypto-core**: The cryptography DuckCount shares with other Lidory products comes from `lidory-crypto-core`, a git submodule: clone with `--recursive`, or run `git submodule update --init` after a plain clone.
+- **lidory-crypto-core**: The cryptography DuckCount shares with other Lidory products comes from `lidory-crypto-core`, a git submodule: clone with `--recursive`, or run `git submodule update --init` after a plain clone. Its relative URL follows the public repositories on GitHub, where `lidory-crypto-core` sits next to this one in `lidory-dev`. On Lidory's Forgejo it's in another organization, so a machine that clones from there needs this once:
+
+  ```bash
+  git config --global --add url.ssh://git@git.lidory.tools/Lidory/lidory-crypto-core.git.insteadOf ssh://git@git.lidory.tools/DuckCount/lidory-crypto-core.git
+  git config --global --add url.ssh://git@git.lidory.tools/Lidory/lidory-crypto-core.git.insteadOf git@git.lidory.tools:DuckCount/lidory-crypto-core.git
+  ```
 - **Audits**: No third-party audit has been conducted yet, but the crate relies on trusted and audited libraries for cryptography.
 - **Vulnerability Reporting**: To report vulnerabilities, please contact us at **[security@duckcount.com](mailto:security@duckcount.com)**.
 
