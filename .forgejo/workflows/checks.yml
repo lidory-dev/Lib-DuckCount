@@ -1,7 +1,11 @@
 name: Checks
 
 on:
+  # Pushes to master only. A branch is checked by its pull request's run, which
+  # branch protection requires: also running on its pushes would check each of
+  # its commits twice. A branch without a pull request isn't checked.
   push:
+    branches: [master]
   pull_request:
 
 jobs:
