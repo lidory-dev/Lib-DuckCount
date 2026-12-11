@@ -18,8 +18,22 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
+      # .gitmodules follows the GitHub mirrors' layout, where lidory-crypto-core
+      # sits next to this repository in lidory-dev. On Forgejo it's in the Lidory
+      # organization instead, and private, which the job's own token can't read:
+      # it reads only this repository. So the submodule comes from there over SSH,
+      # with a read-only deploy key of lidory-crypto-core's in CRYPTO_CORE_DEPLOY_KEY.
+      # Forgejo's host key is pinned here: it was kept when Forgejo moved servers.
+      - name: Fetch lidory-crypto-core
+        env:
+          DEPLOY_KEY: ${{ secrets.CRYPTO_CORE_DEPLOY_KEY }}
+        run: |
+          install -d -m 700 ~/.ssh
+          (umask 077 && printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/crypto-core)
+          echo 'git.lidory.tools ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDtZStKwKliWoNUDA+8s/U+mEkelZ9NRltzqc0lPpcHv' > ~/.ssh/known_hosts
+          git submodule init
+          git config submodule.lidory-crypto-core.url ssh://git@git.lidory.tools/Lidory/lidory-crypto-core.git
+          git -c core.sshCommand='ssh -i ~/.ssh/crypto-core -o IdentitiesOnly=yes' submodule update
       # The bindgen feature of aws-lc-sys, which Cargo.toml turns on, needs
       # libclang and builds aws-lc with CMake.
       - name: Install CMake and libclang
