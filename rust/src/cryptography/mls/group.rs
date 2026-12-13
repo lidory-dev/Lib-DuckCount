@@ -86,12 +86,16 @@
 //! included. The creator's device never held those keys, the server deletes
 //! the key links and key copies it holds for them as it takes the Commits
 //! back, and the numbers of those epochs name keys of the creator's branch
-//! from then on. Where the server took back one Commit, what such a member
-//! writes after the replacement and before reading the creator's Commit is
-//! taken under the same number, and lost alike. Where only the creator's
-//! device refused the first Commit, as when only the creator pinned another
-//! key for its committer, every member but the creator loses what they
-//! wrote for as long as the creator took to replace it.
+//! from then on. However many Commits the server took back, once the
+//! group's epoch number again equals the one such a member's group is at,
+//! what they write there before reading the creator's Commit is taken under
+//! that number, and lost alike: at once for a member whose device applied
+//! only the first of those Commits, as where the server took back one, and,
+//! for one whose device applied more, once the creator's catch-up updates
+//! bring the group there. Where only the creator's device refused the first
+//! Commit, as when only the creator pinned another key for its committer,
+//! every member but the creator loses what they wrote for as long as the
+//! creator took to replace it.
 //!
 //! That order is observable and identical for everyone, since
 //! `GET /groups/{uuid}/messages` returns rows by ascending id. Processing them
