@@ -912,36 +912,38 @@ impl MlsClient {
 
     /// Reads what a GroupInfo says of its group without rejoining it: the
     /// group's id and epoch, who signed it and whether they are pinned, and
-    /// every member its tree holds, this user included, each with the
-    /// fingerprint and signature key their leaf holds.
+    /// every member its tree holds, each with the fingerprint and signature
+    /// key their leaf holds.
     ///
-    /// It is how the host reads the key a group holds for a member where the
-    /// group this device holds lacks it, for a key-change alert, see
-    /// [`clear_identity_pin`](Self::clear_identity_pin): a Commit refused with
-    /// `MlsError::IdentityKeyMismatch` that seats that member, or gives its
-    /// committer another key, leaves this device's tree without the key the
-    /// alert is about. The host asks for a GroupInfo as it does for a rejoin,
-    /// one another member exports, see [`MlsGroup::rejoin_group_info`], and the
-    /// user verifies the key read from it, with
-    /// [`safety_number_for_key`](Self::safety_number_for_key), before the host
-    /// trusts it.
+    /// It is how the host reads the key a Commit refused with
+    /// `MlsError::IdentityKeyMismatch` seats a member under, a key-change
+    /// alert the tree this device holds cannot settle, see
+    /// [`clear_identity_pin`](Self::clear_identity_pin). The host asks for a
+    /// GroupInfo as it does for a rejoin, one another member exports, see
+    /// [`MlsGroup::rejoin_group_info`], and checks that it is of the epoch
+    /// that Commit makes and signed by a member of the group other than the
+    /// one the alert names before it shows the user the key read from it:
+    /// nothing else ties the GroupInfo to that Commit.
     ///
     /// It runs every check [`rejoin_group`](Self::rejoin_group) runs on its
     /// GroupInfo before it builds anything, but those tied to what a rejoin
     /// expects: the GroupInfo may be of any epoch up to 2^32 - 1, hold
     /// anybody, this user or not, and lack the key an external commit is
-    /// built with. Its signer is trusted as a rejoin trusts them, and its
-    /// signature checked: a GroupInfo signed by the member the alert is
-    /// about, whose leaf holds another key than their pin, is refused, and
-    /// the host takes one another member exported. Each member is read with
-    /// the key their leaf holds, checked neither against their pin nor
-    /// against `vouched_members`, which says whom the GroupInfo is taken from
-    /// and no more.
+    /// built with, and its signer is trusted as a rejoin trusts them but for
+    /// `removed_members`, which it is not given. Its signature is checked: a
+    /// GroupInfo signed by the member the alert is about, whose leaf holds
+    /// another key than their pin, is refused, and the host takes one another
+    /// member exported. Each member is read with the key their leaf holds,
+    /// checked neither against their pin nor against `vouched_members`, which
+    /// says whom the GroupInfo is taken from and no more.
     ///
-    /// Its signer vouches for who signed, not for when, nor for what, as on a
-    /// rejoin: the epoch need not be the group's latest, the members need not
-    /// be those the server lists, and the tree is read as its signer signed
-    /// it, hence the user's check of the key read from it.
+    /// Its signer vouches for who signed, not for when, nor for what: the
+    /// GroupInfo may be of an epoch long gone, signed by a member removed
+    /// since from the state they kept, or of a group a user pinned on this
+    /// device made up under the same UUID, its id derived alike. The user's
+    /// check of a key read from it shows that the key is the member's, not
+    /// that the group holds it: that rests on the host's checks of its epoch
+    /// and signer.
     ///
     /// It stores nothing, deletes nothing and pins nobody, whether this device
     /// holds the group or not.
@@ -1091,14 +1093,11 @@ impl MlsClient {
     ///
     /// For a key-change alert, see
     /// [`clear_identity_pin`](Self::clear_identity_pin): `peer_signature_key`
-    /// is the key a group holds for the peer, read from
-    /// [`MlsGroup::members`] or [`inspect_group_info`](Self::inspect_group_info),
-    /// and the digits match those the peer's device shows, see
+    /// is the key the group holds for the peer, read as that says, and the
+    /// digits match those the peer's device shows, see
     /// [`safety_number`](Self::safety_number), only if that key is theirs.
     /// Anywhere else, the safety number to show is the one
     /// [`safety_number`](Self::safety_number) makes from the pin.
-    ///
-    /// [`MlsGroup::members`]: crate::cryptography::mls::group::MlsGroup::members
     ///
     /// # Arguments
     ///
@@ -1451,15 +1450,37 @@ impl MlsClient {
     /// member whose key in the group is not the one pinned for them: either
     /// their key changed, or somebody passed a key of their own off as
     /// theirs. The Commit stored nothing, and the group stays in the epoch
-    /// before it, which the members without that pin have moved past, until
-    /// the user settles it with that member, out of band:
+    /// before it, which members without that pin may have moved past, until
+    /// the user settles it with that member, out of band.
     ///
-    /// 1. The host reads the key the group holds for them: from
-    ///    [`MlsGroup::members`] where this device's tree holds it, as it holds
-    ///    the key of a committer held to their leaf, or else, for a member the
-    ///    Commit seats or a committer it gives another key, from a GroupInfo
-    ///    another member signed, with
-    ///    [`inspect_group_info`](Self::inspect_group_info).
+    /// A member's signature key never changes in a group, every member
+    /// refusing a leaf that gives its holder another key, so the Commit is one
+    /// of two. Either its committer, held to their leaf, holds another key
+    /// than the one this device pinned for them, which this device's tree
+    /// holds too, or it seats the member under another key than the one
+    /// pinned, which only that Commit holds. A Commit giving its committer
+    /// another key, which lidory-crypto-core never builds, is taken by no
+    /// member, so no tree or GroupInfo holds that key: there is no new key
+    /// to read for them.
+    ///
+    /// 1. The host reads the key the group holds for them. Where
+    ///    [`MlsGroup::members`] holds them under another key than the one
+    ///    pinned, it is that one. Otherwise the host asks for a GroupInfo as
+    ///    for a rejoin, and reads it with
+    ///    [`inspect_group_info`](Self::inspect_group_info), checking that it
+    ///    is of the epoch the Commit makes, its `epoch` one past
+    ///    [`MlsGroup::epoch`], and signed by a member other than the one the
+    ///    alert names, its `signer_user_uuid` among [`MlsGroup::members`],
+    ///    before it shows the key. That ties the key to the Commit: the
+    ///    server can serve only GroupInfos members signed, and no member
+    ///    signs one of another branch of the group in that epoch unless a
+    ///    member committed one. A GroupInfo of another epoch, or another
+    ///    signer, may hold another key for them than the Commit does, and is
+    ///    not shown. Where none so checked can be had, the group having moved
+    ///    past that epoch, whose GroupInfos the server then drops, or nobody
+    ///    having taken the Commit, as nobody takes one giving its committer
+    ///    another key, or where it holds them under the key pinned, there is
+    ///    nothing to verify, and the pin stays, as in 4.
     /// 2. The user compares
     ///    [`safety_number_for_key`](Self::safety_number_for_key) for that key
     ///    with the safety number the member's device shows, see
@@ -1469,13 +1490,20 @@ impl MlsClient {
     ///    its copy of every pin following both, see
     ///    [`pinned_signature_key`](Self::pinned_signature_key), then deletes
     ///    the group, see [`delete_group`](Self::delete_group), and rejoins it,
-    ///    see [`rejoin_group`](Self::rejoin_group), in that order: the rejoin
-    ///    holds every leaf to the pins, and is confirmed only by members
-    ///    pinned before it. A channel, which cannot be rejoined, is deleted
-    ///    and made again.
+    ///    see [`rejoin_group`](Self::rejoin_group), its `min_epoch` raised to
+    ///    the epoch the Commit makes, in that order: the rejoin holds every
+    ///    leaf to the pins, and is confirmed only by members pinned before
+    ///    it. A channel, which cannot be rejoined, is deleted and made again.
     /// 4. If they do not, somebody stands between the two users. The pin
-    ///    stays, and the user leaves the group; its creator, who cannot leave
-    ///    it, removes that member instead. A channel is deleted.
+    ///    stays, and the user leaves the group. Its creator, who cannot leave
+    ///    it, and whose device is still in the epoch the Commit is for,
+    ///    removes that member with a Commit for that epoch, which the server
+    ///    stores through `POST /groups/{uuid}/commits/replacement` in place of
+    ///    the one refused and every one stored after it, and refuses for its
+    ///    epoch through `DELETE /groups/{uuid}/members`. A member whose device
+    ///    took the Commit replaced then deletes the group and rejoins it, see
+    ///    the [`group`](crate::cryptography::mls::group) module documentation
+    ///    on concurrent commits. A channel is deleted.
     ///
     /// A pin holds across every group: once it holds the new key, a group
     /// whose tree still holds the one cleared raises the same alert at that
@@ -1484,6 +1512,7 @@ impl MlsClient {
     /// [`MlsGroup::process_incoming_message`]: crate::cryptography::mls::group::MlsGroup::process_incoming_message
     /// [`MlsGroup::process_channel_message`]: crate::cryptography::mls::group::MlsGroup::process_channel_message
     /// [`MlsGroup::members`]: crate::cryptography::mls::group::MlsGroup::members
+    /// [`MlsGroup::epoch`]: crate::cryptography::mls::group::MlsGroup::epoch
     ///
     /// # Arguments
     ///

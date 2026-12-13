@@ -16,7 +16,8 @@ mod tests {
     use lidory_crypto_core::mls::storage::sealed_record::SealingKey;
     use lidory_crypto_core::mls::storage::{MlsNamespace, MlsStore, MlsStoreError};
     use lidory_crypto_core::mls::types::{
-        GroupRejoin, InviteeKeyPackage, MemberInfo, PinnedIdentity, ProcessedMessage, VouchedMember,
+        GroupInfoContents, GroupRejoin, InviteeKeyPackage, MemberInfo, PinnedIdentity,
+        ProcessedMessage, VouchedMember,
     };
     use lidory_crypto_core::signatures::error::MlsError;
     use lidory_crypto_core::signatures::fingerprint::{fingerprint, safety_number};
@@ -3401,9 +3402,15 @@ mod tests {
 
         accept(bob_group);
 
-        // The key Alice's group holds for Bob, which the GroupInfo Carol
-        // signs holds too.
+        // The key Alice's group holds for Bob, which differs from her pin, and
+        // which the GroupInfo Carol signs of the epoch his update makes holds
+        // too.
         let group_key = key_of(alice_group.members().unwrap(), &bob);
+        assert_ne!(
+            alice.client.pinned_signature_key(bob.uuid.clone()).unwrap(),
+            Some(group_key.clone())
+        );
+
         let group_info = carol_group.rejoin_group_info().unwrap();
 
         let contents = alice
@@ -3411,7 +3418,8 @@ mod tests {
             .inspect_group_info(group_info.clone(), group_uuid.clone(), Vec::new())
             .unwrap();
 
-        assert_eq!(contents.epoch, floor + 1);
+        assert_eq!(contents.epoch, alice_group.epoch().unwrap() + 1);
+        assert_eq!(contents.signer_user_uuid, carol.uuid);
         assert_eq!(key_of(contents.members, &bob), group_key);
 
         assert_eq!(
@@ -3429,7 +3437,7 @@ mod tests {
                 group_info.clone(),
                 group_uuid.clone(),
                 floor + 1,
-                floor,
+                floor + 1,
                 uuids(&[&bob, &carol]),
                 Vec::new(),
                 Vec::new(),
@@ -3493,6 +3501,132 @@ mod tests {
                 if sender_user_uuid == bob.uuid
         ));
         assert!(reads(&alice_group, carol_group, created_by(&alice)));
+    }
+
+    #[test]
+    fn test_a_key_change_alert_on_a_member_seated_is_verified_from_a_group_info_of_its_epoch() {
+        // Carol pinned another key for Dave than the one Alice, the creator,
+        // seats him under: she refuses Alice's Commit, naming him, which Bob
+        // takes. Her tree lacks Dave, so she reads his key from a GroupInfo of
+        // the epoch the Commit makes that Bob signs, a GroupInfo of the epoch
+        // before failing her checks, verifies it, pins it again and rejoins.
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+        let carol = TestUser::new();
+        let dave = TestUser::new();
+
+        let group_uuid = new_group_uuid();
+        let groups = establish_group_as(&group_uuid, &alice, &[&bob, &carol]);
+        let (alice_group, bob_group, carol_group) = (&groups[0], &groups[1], &groups[2]);
+
+        carol
+            .client
+            .pin_identity(
+                dave.uuid.clone(),
+                TestUser::new().client.signature_public_key(),
+            )
+            .unwrap();
+
+        let stale_group_info = bob_group.rejoin_group_info().unwrap();
+        let addition = alice_group
+            .add_members(vec![dave.invitation()], None)
+            .unwrap();
+        accept(alice_group);
+
+        assert!(matches!(
+            carol_group
+                .process_incoming_message(addition.commit.clone(), created_by(&alice))
+                .unwrap_err(),
+            MlsError::IdentityKeyMismatch(uuid) if uuid == dave.uuid
+        ));
+        bob_group
+            .process_incoming_message(addition.commit, created_by(&alice))
+            .unwrap();
+
+        dave.client
+            .join_group(
+                addition.welcome,
+                Some(group_uuid.clone()),
+                uuids(&[&alice, &bob, &carol]),
+                true,
+            )
+            .unwrap();
+
+        let carol_members = member_uuids(carol_group);
+        assert!(!carol_members.contains(&dave.uuid));
+
+        let epoch = carol_group.epoch().unwrap();
+        let read = |group_info: Vec<u8>| {
+            carol
+                .client
+                .inspect_group_info(group_info, group_uuid.clone(), Vec::new())
+                .unwrap()
+        };
+        let passes_checks = |contents: &GroupInfoContents| {
+            contents.epoch == epoch + 1
+                && contents.signer_user_uuid != dave.uuid
+                && carol_members.contains(&contents.signer_user_uuid)
+        };
+
+        assert!(!passes_checks(&read(stale_group_info)));
+
+        let group_info = bob_group.rejoin_group_info().unwrap();
+        let contents = read(group_info.clone());
+
+        assert!(passes_checks(&contents));
+
+        let group_key = key_of(contents.members, &dave);
+
+        assert_eq!(group_key, dave.client.signature_public_key());
+        assert_eq!(
+            dave.client.safety_number(carol.uuid.clone()).unwrap(),
+            Some(
+                carol
+                    .client
+                    .safety_number_for_key(dave.uuid.clone(), group_key.clone())
+                    .unwrap()
+            )
+        );
+
+        carol.client.clear_identity_pin(dave.uuid.clone()).unwrap();
+        carol
+            .client
+            .pin_identity(dave.uuid.clone(), group_key)
+            .unwrap();
+        carol
+            .client
+            .delete_group(carol_group.mls_group_id().unwrap())
+            .unwrap();
+
+        let rejoin = carol
+            .client
+            .rejoin_group(
+                group_info,
+                group_uuid.clone(),
+                epoch + 1,
+                epoch + 1,
+                uuids(&[&alice, &bob, &dave]),
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+
+        for group in [alice_group, bob_group] {
+            assert!(matches!(
+                group
+                    .process_incoming_message(rejoin.commit.clone(), created_by(&alice))
+                    .unwrap(),
+                ProcessedMessage::Commit { committer_user_uuid, .. }
+                    if committer_user_uuid == Some(carol.uuid.clone())
+            ));
+        }
+
+        let carol_group = carol.client.load_group(rejoin.mls_group_id).unwrap();
+
+        assert_eq!(
+            carol_group.content_key(group_uuid.clone()).unwrap(),
+            alice_group.content_key(group_uuid).unwrap()
+        );
     }
 
     /// A round trip through DuckCount's groups of what a member joined
