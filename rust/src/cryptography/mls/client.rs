@@ -827,9 +827,12 @@ impl MlsClient {
     ///   no longer among [`MlsGroup::members`], and their addition as one after
     ///   which they are among them again: a Commit the host processed or
     ///   applied in the group, never the server's list or a GroupInfo it
-    ///   serves. A member added back while this device was logged out stays
-    ///   among them, and the rejoin fails until the host learns of it so:
-    ///   with `MlsError::UntrustedGroupInfo` from a GroupInfo they signed,
+    ///   serves, or the Commit adding them back that this device refused with
+    ///   a key-change alert, once the user has verified the key it seats them
+    ///   under, see [`clear_identity_pin`](Self::clear_identity_pin). A
+    ///   member added back while this device was logged out stays among them,
+    ///   and the rejoin fails until the host learns of it so: with
+    ///   `MlsError::UntrustedGroupInfo` from a GroupInfo they signed,
     ///   `MlsError::UnexpectedMembers` from any other.
     /// * `vouched_members` - The members the host recorded for this group
     ///   while it held it, each under the signature key its tree held for
@@ -1493,7 +1496,18 @@ impl MlsClient {
     ///    see [`rejoin_group`](Self::rejoin_group), its `min_epoch` raised to
     ///    the epoch the Commit makes, in that order: the rejoin holds every
     ///    leaf to the pins, and is confirmed only by members pinned before
-    ///    it. A channel, which cannot be rejoined, is deleted and made again.
+    ///    it. Where this device saw the member removed, the Commit seating
+    ///    them again, the host drops them from `removed_members`, and from
+    ///    the copy of it the host keeps, before it rejoins: that Commit, its
+    ///    key now verified, is the one adding them back, which this device
+    ///    never applied, and every GroupInfo of the group holds them, so the
+    ///    rejoin would otherwise fail from each, with
+    ///    `MlsError::UnexpectedMembers`, or `MlsError::UntrustedGroupInfo`
+    ///    from one they signed. Nothing the removal guarded against gets
+    ///    through for it: under the new pin, a GroupInfo signed under their
+    ///    old key is refused with `MlsError::UntrustedGroupInfo`, and one
+    ///    whose tree holds it with `MlsError::IdentityKeyMismatch`. A channel,
+    ///    which cannot be rejoined, is deleted and made again.
     /// 4. If they do not, somebody stands between the two users. The pin
     ///    stays, and the user leaves the group. Its creator, who cannot leave
     ///    it, and whose device is still in the epoch the Commit is for,
