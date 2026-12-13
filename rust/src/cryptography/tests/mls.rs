@@ -90,6 +90,14 @@ mod tests {
         fn records(&self) -> Records {
             self.records.lock().unwrap().clone()
         }
+
+        /// A store holding a copy of everything this one holds now, as
+        /// somebody copying the host's database would.
+        fn copy(&self) -> Arc<Self> {
+            Arc::new(Self {
+                records: Mutex::new(self.records()),
+            })
+        }
     }
 
     impl MlsStore for TestStore {
@@ -174,6 +182,19 @@ mod tests {
     /// Applies a commit that the (imaginary) server accepted.
     fn accept(group: &MlsGroup) {
         group.apply_pending_commit().unwrap();
+    }
+
+    /// A copy of `user`'s store taken now, opened with the secret their
+    /// client is: what somebody holding both reads of a group, as `user` does.
+    fn copy_of(user: &TestUser) -> TestUser {
+        let store = user.store.copy();
+        let client = MlsClient::new(user.uuid.clone(), SECRET.to_vec(), store.clone()).unwrap();
+
+        TestUser {
+            uuid: user.uuid.clone(),
+            store,
+            client,
+        }
     }
 
     /// The UUID of a group the DuckCount API holds, nobody's yet.
@@ -346,47 +367,131 @@ mod tests {
         }
     }
 
+    /// Whether `reader`, holding to `policy`, reads the application message
+    /// `sender` sends now.
+    fn reads(sender: &MlsGroup, reader: &MlsGroup, policy: Option<CommitPolicy>) -> bool {
+        let message = sender
+            .encrypt_application_message(b"read on".to_vec())
+            .unwrap();
+
+        reader
+            .process_incoming_message(message, policy)
+            .is_ok_and(|processed| {
+                matches!(processed, ProcessedMessage::ApplicationMessage { payload, .. }
+                    if payload == b"read on")
+            })
+    }
+
     #[test]
-    fn test_members_holding_to_the_commit_policy_apply_the_creators_update() {
-        // Alice, the creator, replaces a Commit nobody could apply with nobody
-        // left to remove: an update, which the server lists with no departed
-        // members.
+    fn test_members_holding_to_the_commit_policy_apply_any_members_update() {
+        // Each member in turn updates their own leaf, Alice, the creator, as
+        // anybody else, and the server stores each update with nobody
+        // departed. A copy of Bob's state follows the group through Alice's
+        // update, and reads nothing once his own is taken.
         let alice = TestUser::new();
         let bob = TestUser::new();
         let carol = TestUser::new();
 
         let group_uuid = new_group_uuid();
         let groups = establish_group_as(&group_uuid, &alice, &[&bob, &carol]);
-        let (alice_group, bob_group, carol_group) = (&groups[0], &groups[1], &groups[2]);
 
-        let epoch = alice_group.epoch().unwrap();
+        let copy = copy_of(&bob);
+        let copy_group = copy
+            .client
+            .load_group(groups[1].mls_group_id().unwrap())
+            .unwrap();
+
         let mut expected = uuids(&[&alice, &bob, &carol]);
         expected.sort();
 
-        let update = alice_group.update().unwrap();
-        let next_key = alice_group
-            .content_key_after_pending_commit(group_uuid.clone())
+        for (committer, index) in [(&alice, 0), (&bob, 1), (&carol, 2)] {
+            let committer_group = &groups[index];
+            let epoch = committer_group.epoch().unwrap();
+
+            let update = committer_group.update().unwrap();
+            let next_key = committer_group
+                .content_key_after_pending_commit(group_uuid.clone())
+                .unwrap();
+
+            for (_, group) in groups.iter().enumerate().filter(|(i, _)| *i != index) {
+                assert!(matches!(
+                    group
+                        .process_incoming_message(update.clone(), created_by(&alice))
+                        .unwrap(),
+                    ProcessedMessage::Commit { committer_user_uuid, removed_self: false, .. }
+                        if committer_user_uuid == Some(committer.uuid.clone())
+                ));
+            }
+
+            accept(committer_group);
+
+            // One epoch further, under a key every member derives, and nobody
+            // added or removed.
+            for group in &groups {
+                assert_eq!(group.epoch().unwrap(), epoch + 1);
+                assert_eq!(group.content_key(group_uuid.clone()).unwrap(), next_key);
+                assert_eq!(member_uuids(group), expected);
+            }
+
+            if committer.uuid == alice.uuid {
+                copy_group
+                    .process_incoming_message(update, created_by(&alice))
+                    .unwrap();
+
+                assert!(reads(&groups[0], &copy_group, created_by(&alice)));
+            } else if committer.uuid == bob.uuid {
+                assert!(
+                    copy_group
+                        .process_incoming_message(update, created_by(&alice))
+                        .is_err()
+                );
+                assert!(!reads(&groups[0], &copy_group, created_by(&alice)));
+            }
+        }
+
+        assert!(reads(&groups[0], &groups[1], created_by(&alice)));
+    }
+
+    #[test]
+    fn test_a_members_update_is_refused_by_whoever_pinned_another_key_for_them() {
+        // Alice, the creator, pinned another key for Bob than his leaf holds,
+        // and refuses his update, naming him, which Carol takes.
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+        let carol = TestUser::new();
+
+        let groups = establish_group(&alice, &[&bob, &carol]);
+        let (alice_group, bob_group, carol_group) = (&groups[0], &groups[1], &groups[2]);
+
+        alice.client.clear_identity_pin(bob.uuid.clone()).unwrap();
+        alice
+            .client
+            .pin_identity(
+                bob.uuid.clone(),
+                TestUser::new().client.signature_public_key(),
+            )
             .unwrap();
 
-        for group in [bob_group, carol_group] {
-            assert!(matches!(
-                group
-                    .process_incoming_message(update.clone(), created_by(&alice))
-                    .unwrap(),
-                ProcessedMessage::Commit { committer_user_uuid, removed_self: false, .. }
-                    if committer_user_uuid == Some(alice.uuid.clone())
-            ));
-        }
+        let epoch = alice_group.epoch().unwrap();
+        let update = bob_group.update().unwrap();
+        let before = alice.store.records();
 
-        accept(alice_group);
+        assert!(matches!(
+            alice_group
+                .process_incoming_message(update.clone(), created_by(&alice))
+                .unwrap_err(),
+            MlsError::IdentityKeyMismatch(uuid) if uuid == bob.uuid
+        ));
+        assert_eq!(alice.store.records(), before);
+        assert_eq!(alice_group.epoch().unwrap(), epoch);
 
-        // One epoch further, under a key every member derives, and nobody
-        // added or removed.
-        for group in [alice_group, bob_group, carol_group] {
-            assert_eq!(group.epoch().unwrap(), epoch + 1);
-            assert_eq!(group.content_key(group_uuid.clone()).unwrap(), next_key);
-            assert_eq!(member_uuids(group), expected);
-        }
+        assert!(matches!(
+            carol_group
+                .process_incoming_message(update, created_by(&alice))
+                .unwrap(),
+            ProcessedMessage::Commit { committer_user_uuid, .. }
+                if committer_user_uuid == Some(bob.uuid.clone())
+        ));
     }
 
     #[test]
@@ -668,7 +773,8 @@ mod tests {
     #[test]
     fn test_a_member_but_the_creator_may_remove_nobody_but_departed_members() {
         // Carol has left, and Bob, a member, tries what only Alice, the
-        // creator, may do.
+        // creator, may do: an update of his own leaf too, which, stored with
+        // Carol departed, would take the place of her removal.
         let alice = TestUser::new();
         let bob = TestUser::new();
         let carol = TestUser::new();
@@ -690,7 +796,7 @@ mod tests {
                 vec![carol.uuid.clone(), dave.uuid.clone()],
             ),
             ("a removal of the creator", vec![alice.uuid.clone()]),
-            ("an update removing nobody", Vec::new()),
+            ("an update stored with a departed member", Vec::new()),
         ]
         .map(|(attempt, removed)| {
             let commit = if removed.is_empty() {
@@ -871,6 +977,87 @@ mod tests {
                     if committer_user_uuid == Some(group.mallory_uuid.clone())
             ));
             assert!(!member_uuids(member_group).contains(&departed));
+        }
+    }
+
+    #[test]
+    fn test_an_update_giving_its_committer_another_key_is_refused_by_every_member() {
+        // Mallory, a member playing a plain mls-rs client, sends an update of
+        // nothing but her leaf, under a signature key of her own making, under
+        // her name or under that of somebody outside the group. Alice, the
+        // creator, has her pinned, Bob nobody. Stored with nobody departed, it
+        // is held to her leaf, and refused with the same error by both, before
+        // any pin.
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+
+        let mut group = establish_group_with_mallory(&alice, &bob, 0, false);
+        let epoch = group.alice_group.epoch().unwrap();
+
+        let crypto_provider = crypto_provider();
+        let cipher_suite_provider = crypto_provider.cipher_suite_provider(CIPHER_SUITE).unwrap();
+
+        let leaf_changes = [
+            ("her key", group.mallory_uuid.clone()),
+            ("her leaf to a stranger", Uuid::new_v4().to_string()),
+        ]
+        .map(|(change, user_uuid)| {
+            let (secret, public) = cipher_suite_provider.signature_key_generate().unwrap();
+            let credential = BasicCredential::new(user_uuid.into_bytes()).into_credential();
+
+            let mallory = &mut group.mallory_group;
+
+            let commit = mallory
+                .commit_builder()
+                .set_new_signing_identity(secret, SigningIdentity::new(credential, public))
+                .build()
+                .unwrap()
+                .commit_message
+                .to_bytes()
+                .unwrap();
+            mallory.clear_pending_commit();
+
+            (change, commit)
+        });
+
+        for (user, member_group) in [(&alice, &group.alice_group), (&bob, &group.bob_group)] {
+            let before = user.store.records();
+
+            for (change, commit) in &leaf_changes {
+                assert!(
+                    matches!(
+                        member_group
+                            .process_incoming_message(commit.clone(), created_by(&alice))
+                            .unwrap_err(),
+                        MlsError::UnauthorizedChange
+                    ),
+                    "an update changing {change} must be refused alike"
+                );
+            }
+
+            assert_eq!(user.store.records(), before);
+            assert_eq!(member_group.epoch().unwrap(), epoch);
+        }
+
+        // Her update keeping the key her leaf had is taken by both.
+        let update = group
+            .mallory_group
+            .commit_builder()
+            .build()
+            .unwrap()
+            .commit_message
+            .to_bytes()
+            .unwrap();
+
+        for member_group in [&group.alice_group, &group.bob_group] {
+            assert!(matches!(
+                member_group
+                    .process_incoming_message(update.clone(), created_by(&alice))
+                    .unwrap(),
+                ProcessedMessage::Commit { committer_user_uuid, .. }
+                    if committer_user_uuid == Some(group.mallory_uuid.clone())
+            ));
+            assert_eq!(member_group.epoch().unwrap(), epoch + 1);
         }
     }
 

@@ -1048,6 +1048,7 @@ dependencies = [
  "mls-rs-codec",
  "mls-rs-core",
  "mls-rs-crypto-awslc",
+ "mls-rs-crypto-hpke",
  "opaque-ke",
  "rand",
  "serde",

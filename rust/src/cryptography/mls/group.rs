@@ -34,9 +34,11 @@
 //! server order wins.**
 //!
 //! The DuckCount API stores one Commit for each epoch of a group it holds, and
-//! only through the routes that change the group's members: each reads the
-//! epoch a Commit is for from its cleartext header, and stores it only for the
-//! epoch the group is in, refusing any other with a 409 naming that epoch.
+//! only through the routes that change the group's members and the one that
+//! stores a member's update of their own leaf,
+//! `POST /groups/{uuid}/commits/update`: each reads the epoch a Commit is for
+//! from its cleartext header, and stores it only for the epoch the group is
+//! in, refusing any other with a 409 naming that epoch.
 //! `POST /groups/{uuid}/messages` refuses whatever that header does not name
 //! an application message. A Commit stored there would take every member who
 //! applied it to an epoch the server never counted, and the server would
@@ -63,19 +65,21 @@
 //! In a group the DuckCount API holds, its creator commits whatever they
 //! change, and any other member only the removal of members who have departed,
 //! which is how a member who left is cut off while the creator's phone is
-//! offline, and, from outside the group, the resync of their own leaf that
-//! brings them back after a log-out, which changes nobody. Such a removal has
-//! to remove exactly the members the server stored it with, who it checked had
-//! departed: the host passes their list with each message, and every member
-//! decides on it alike, see [`CommitPolicy`]. Every member refuses any other
-//! Commit, see
+//! offline, the update of their own leaf, which changes nobody and heals them,
+//! see [`update`](MlsGroup::update), and, from outside the group, the resync
+//! of their own leaf that brings them back after a log-out, which changes
+//! nobody either. Such a removal has to remove exactly the members the server
+//! stored it with, who it checked had departed, and an update or a resync is
+//! taken only where it stored it with nobody departed: the host passes their
+//! list with each message, and every member decides on it alike, see
+//! [`CommitPolicy`]. Every member refuses any other Commit, see
 //! [`process_incoming_message`](MlsGroup::process_incoming_message). A refused
 //! Commit applies nothing and clears nothing, a Commit of this user's still
 //! pending included. What can compete, then, is any two of these: a Commit of
-//! the creator's, a member's removal of somebody who departed, and a member's
-//! rejoin. The one the server stored is the one every member applies, a Commit
-//! of their own still pending cleared as they apply it, and a rejoin that lost
-//! is deleted and made again, see above.
+//! the creator's, a member's removal of somebody who departed, a member's
+//! update, and a member's rejoin. The one the server stored is the one every
+//! member applies, a Commit of their own still pending cleared as they apply
+//! it, and a rejoin that lost is deleted and made again, see above.
 
 #[cfg(doc)]
 use lidory_crypto_core::mls::tree_bounds::{self, max_tree_message_len};
@@ -263,10 +267,11 @@ impl MlsGroup {
     /// checked against that pin, see [`MlsClient::join_group`], so the tree it
     /// opens is the creator's word. Every member seated since was seated by a
     /// Commit of theirs: its members refuse every Proposal, and any other
-    /// member's Commit but one removing members who have departed, or a
-    /// member's resync of their own leaf, see
+    /// member's Commit but one removing members who have departed, a member's
+    /// update of their own leaf, or their resync of it, see
     /// [`process_incoming_message`](Self::process_incoming_message). Such a
-    /// removal seats nobody, and the update path it carries is its
+    /// removal or update seats nobody, one held to its committer's leaf that
+    /// adds anybody being refused, and the update path it carries is its
     /// committer's own, held to the key their leaf already had, see
     /// `check_member_committer_leaf` in lidory-crypto-core's `mls::config`,
     /// and a resync seats the member it removes again, under the key their
@@ -516,17 +521,39 @@ impl MlsGroup {
     /// Nothing about the membership changes, but for a departing member whose
     /// proposal to remove themselves this user kept, which the Commit takes,
     /// removing them, as every Commit this user builds does; what changes is
-    /// that any secret an attacker may have captured stops being useful, which
-    /// is the whole point of doing it periodically. The DuckCount API stores
-    /// such a Commit only through `POST /groups/{uuid}/commits/replacement`:
-    /// the creator's device sends one there when it replaces a Commit nobody
-    /// could apply and has nobody to remove with it.
+    /// that the keys a copy of this device's state holds stop opening later
+    /// epochs.
+    ///
+    /// Only a Commit of this user's own replaces their leaf key: those of
+    /// anybody else seal path secrets to keys this user already holds. The
+    /// host sends one from time to time, and right after joining from a
+    /// last-resort key package, see [`WelcomeInspection::from_last_resort`],
+    /// and it heals this user once the server stores it and the members take
+    /// it. Only against a copy that just reads, though: whoever made it holds
+    /// this user's signature key, which never changes, and an update of theirs
+    /// the server stores first leaves this user out of the group, this user's
+    /// own then refused for its epoch.
+    ///
+    /// The DuckCount API stores it through
+    /// `POST /groups/{uuid}/commits/update`, with nobody departed, as the one
+    /// Commit of the epoch the group is in, and through
+    /// `POST /groups/{uuid}/commits/replacement` when the creator's device
+    /// replaces a Commit nobody could apply and has nobody to remove with it.
     /// `POST /groups/{uuid}/messages` refuses it, see the module documentation
     /// on concurrent commits.
     ///
     /// Members holding to a commit policy, see
-    /// [`process_incoming_message`](Self::process_incoming_message), refuse it
-    /// from anybody but the group's creator.
+    /// [`process_incoming_message`](Self::process_incoming_message), take it
+    /// from any member where the server stored it with nobody departed,
+    /// holding their leaf to the signature key it had, and from the creator
+    /// alone where it stored it with departed members, whose removal it would
+    /// otherwise stand in for. A member who pinned another key for this user
+    /// than their leaf holds refuses it with `MlsError::IdentityKeyMismatch`
+    /// naming this user, as any Commit of theirs.
+    /// [`read_application_message`](Self::read_application_message) refuses
+    /// it, so a host sends none in a channel.
+    ///
+    /// [`WelcomeInspection::from_last_resort`]: crate::cryptography::mls::types::WelcomeInspection::from_last_resort
     ///
     /// # Returns
     ///
@@ -614,13 +641,18 @@ impl MlsGroup {
     /// An application message is read whichever member sent it. A Commit is
     /// applied whichever member sent it, and a departing member's proposal to
     /// remove themselves kept, unless `policy` says who may change the group:
-    /// its creator, whose Commits are applied whatever they change, and any
-    /// other member only to remove exactly the departed members the server
-    /// stored the Commit with. Any other Commit is then refused, and so is
-    /// every Proposal, the creator's own included. Every other Proposal is
-    /// refused whatever `policy`. A group whose members never change is read
-    /// with [`read_application_message`](Self::read_application_message)
-    /// instead.
+    /// its creator, whose Commits are applied whatever they change, any member
+    /// their update of their own leaf, where the server stored it with nobody
+    /// departed, and any other member only to remove exactly the departed
+    /// members the server stored the Commit with. Any other Commit is then
+    /// refused, and so is every Proposal, the creator's own included. Every
+    /// other Proposal is refused whatever `policy`, and so is a Commit
+    /// carrying a ReInit, a pre-shared key, a change to the group context's
+    /// extensions or an Update, proposals no client of lidory-crypto-core
+    /// builds, before mls-rs checks anything it carries: a ReInit would leave
+    /// the group refusing every Commit after it, the removal of whoever sent
+    /// it included. A group whose members never change is read with
+    /// [`read_application_message`](Self::read_application_message) instead.
     ///
     /// The members of a group the DuckCount API holds name its creator, who
     /// adds and removes members. A Commit from anybody else would add or
@@ -639,7 +671,11 @@ impl MlsGroup {
     /// server's list for that message and not on their own view of who has
     /// departed, so all decide alike, and the creator replaces it. With any
     /// other message the server names nobody, and any member's Commit but the
-    /// creator's is refused.
+    /// creator's is refused, but for an update of their own leaf and nothing
+    /// else, which changes nobody and heals its committer alone: only a
+    /// member's own Commit replaces their leaf key, and one whose Commits were
+    /// all refused would keep the key of their join, with which a copy of
+    /// their state taken since reads every epoch after it.
     ///
     /// Who has departed is the server's word, as it is the server that tells
     /// of a leave: a server naming somebody who never left lets any member
@@ -675,14 +711,19 @@ impl MlsGroup {
     /// naming a member of their choosing, such as an `IdentityKeyMismatch` for
     /// a contact of this user's whose key never changed. Only what fails
     /// before mls-rs gets to what the Commit changes, authentication above
-    /// all, is refused otherwise, with an error that names nobody. A removal
-    /// of the departed whose update path gives its committer a leaf other
-    /// than theirs, a signature key of their own making or another member's
-    /// name, is refused with this error too, by every member alike, before
-    /// that leaf is checked against any pin: left to the pins, it would be
-    /// refused one way by the members who have a key pinned for whoever it
-    /// names, the creator among them for anybody they seated, and another way
-    /// by the rest, and the creator, waiting on it, would never replace it.
+    /// all, is refused otherwise, with an error that names nobody. A Commit
+    /// taken holding its committer's leaf, a removal of the departed or
+    /// anybody's update stored with nobody departed, is refused with this
+    /// error too, by every member alike, if it adds anybody, or if its update
+    /// path gives its committer a leaf other than theirs, a signature key of
+    /// their own making or another member's name, before that leaf is checked
+    /// against any pin: left to the pins, it would be refused one way by the
+    /// members who have a key pinned for whoever it names, the creator among
+    /// them for anybody they seated, and another way by the rest, and the
+    /// creator, waiting on it, would never replace it. One keeping the leaf
+    /// they had is refused by a member who pinned another key for them than
+    /// that leaf holds, as `IdentityKeyMismatch` naming them, and taken by the
+    /// rest.
     ///
     /// Whatever `policy`, a Commit mls-rs has taken that leaves the group's
     /// tree or group context past the bounds every member holds them to, or
@@ -718,15 +759,17 @@ impl MlsGroup {
     /// # Errors
     ///
     /// * `MlsError::UnauthorizedChange` - If `policy` is given and the message
-    ///   is a Commit it does not allow, one from a member other than the
-    ///   creator whose update path does not keep the leaf they had included,
-    ///   a Commit from outside the group other than a member's resync of
-    ///   their own leaf, or a Proposal; or, whatever `policy`, if it is a
-    ///   Commit leaving the group's tree or group context past their bounds,
-    ///   or more than [`MAX_GROUP_MEMBERS`] members, further than the group
-    ///   was, unless it removes this user, or a Proposal other than a
-    ///   departing member's one proposal to remove themselves. Nothing is
-    ///   stored.
+    ///   is a Commit it does not allow, including one it takes holding its
+    ///   committer's leaf (any member's but the creator's, and anybody's update
+    ///   stored with nobody departed) that adds anybody or whose update path
+    ///   does not keep the leaf they had, a Commit from outside the group
+    ///   other than a member's resync of their own leaf, or a Proposal; or,
+    ///   whatever `policy`, if it is a Commit carrying a ReInit, a pre-shared
+    ///   key, a change to the group context's extensions or an Update, or
+    ///   leaving the group's tree or group context past their bounds, or more
+    ///   than [`MAX_GROUP_MEMBERS`] members, further than the group was,
+    ///   unless it removes this user, or a Proposal other than a departing
+    ///   member's one proposal to remove themselves. Nothing is stored.
     /// * `MlsError::InvalidMessage` - If the message is longer than
     ///   [`MAX_MESSAGE_LEN`], cannot be parsed, or was not encrypted to the
     ///   group, and is not a Commit from outside it where `policy` is given.
@@ -737,16 +780,22 @@ impl MlsGroup {
     ///   until then, see [`MlsError::GroupStateTooLarge`].
     /// * `MlsError::IdentityKeyMismatch` - If a member's signature key differs
     ///   from the one pinned for them: a member the Commit adds or updates,
-    ///   from the creator if `policy` is given.
+    ///   from the creator if `policy` is given, but for their update stored
+    ///   with nobody departed; or the committer of a Commit `policy` takes
+    ///   holding their leaf, their update included, where this user pinned
+    ///   another key for them than the one their leaf holds, naming them,
+    ///   which members without that pin take. Nothing is stored.
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
     /// * `MlsError::ProtocolFailed` - If the message belongs to another group, is
     ///   for an epoch too old to still be retained, or fails authentication,
     ///   or if it is a Commit whose committer's update path holds a signature
     ///   key other than the one their leaf had, from the creator if `policy`
-    ///   is given, and no key is pinned for them, or a Commit from outside
-    ///   the group for an epoch other than the one it is in, as a second one
-    ///   built from the GroupInfo another was is, or carrying a proposal of a
-    ///   type some member does not support, as any custom one is.
+    ///   is given, but for their update stored with nobody departed, and no
+    ///   key is pinned for them, or a Commit from outside the group for an
+    ///   epoch other than the one it is in, as a second one built from the
+    ///   GroupInfo another was is, or a Commit, from within the group or
+    ///   outside it, carrying a proposal of a type some member does not
+    ///   support, as any custom one is.
     /// * `MlsError::StorageFailed` - If the resulting state cannot be stored.
     /// * `MlsError::StorageIntegrityFailed` - If the pin map or the identity
     ///   record is missing or fails authentication, or the map was rolled
@@ -770,6 +819,11 @@ impl MlsGroup {
     /// somebody else in behind the roster [`MlsClient::join_group`] checked, or
     /// leave a Proposal pending, which stops the group sending until somebody
     /// commits it.
+    ///
+    /// It refuses every Commit, a peer's update of their own leaf included, so
+    /// a group read only so never leaves the epoch it was joined at, and never
+    /// heals: a copy of either member's state reads it for good, see
+    /// [`update`](Self::update).
     ///
     /// A message that would grow the group past the most a group may store is
     /// refused as well: mls-rs keeps a key for every generation its sender

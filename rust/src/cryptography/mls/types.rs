@@ -46,12 +46,13 @@ pub struct WelcomeInspection {
     /// join to this user's own first Commit in it, others' Commits healing
     /// nothing.
     ///
-    /// A DuckCount host sends no Commit for it. In a group the DuckCount API
-    /// holds, the one a user joins is never one they created, and its members
-    /// refuse an update from anybody but its creator, see
-    /// [`MlsGroup::update`]; a channel is read with
-    /// [`MlsGroup::read_application_message`], which refuses every Commit.
-    /// Short of a Commit of this user's own, such as a removal of the
+    /// In a group the DuckCount API holds, a DuckCount host sends
+    /// [`MlsGroup::update`] once joined, which its members take from any
+    /// member where the server stored it with nobody departed, as
+    /// `POST /groups/{uuid}/commits/update` does, see [`CommitPolicy`]. A
+    /// channel is read with [`MlsGroup::read_application_message`], which
+    /// refuses every Commit, so it sends none there. Short of a Commit of this
+    /// user's own the server stores, that update or a removal of the
     /// departed, only the key package's retirement bounds the exposure, see
     /// [`MlsClient::generate_key_packages`]. The join says it again, in
     /// [`GroupJoin::from_last_resort`], unless it fails once the group is
@@ -103,10 +104,14 @@ pub struct CommitPolicy {
     /// it, and nobody for any other message. Any other member's Commit is
     /// applied only if it removes exactly these members, all of them and
     /// nobody else; the order they are named in does not matter, nor a member
-    /// named twice. A member's resync of their own leaf, the Commit from
-    /// outside the group they rejoin with after a log-out, is applied only if
-    /// this names nobody, as it does for the Commit
-    /// `POST /groups/{uuid}/commits/rejoin` stores.
+    /// named twice. A member's update of their own leaf, a Commit of nothing
+    /// else, is applied from any member, holding the signature key their leaf
+    /// had, only if this names nobody, as it does for the Commit
+    /// `POST /groups/{uuid}/commits/update` stores; named with departed
+    /// members, it is applied from the creator alone. A member's resync of
+    /// their own leaf, the Commit from outside the group they rejoin with
+    /// after a log-out, is applied only if this names nobody, as it does for
+    /// the Commit `POST /groups/{uuid}/commits/rejoin` stores.
     ///
     /// It is the server's list for that one message, never this device's own
     /// view of who has departed, so that every member decides alike about

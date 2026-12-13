@@ -13,7 +13,9 @@ use crate::cryptography::mls::types::CommitPolicy;
 
 impl CommitRule for CommitPolicy {
     /// Refuses a Commit `allows` does not, and holds the leaf of any
-    /// committer but the creator to the one they had.
+    /// committer but the creator to the one they had. Not asked of a member's
+    /// update of their own leaf stored with nobody departed, see
+    /// `allows_self_update`.
     ///
     /// # Errors
     ///
@@ -38,6 +40,16 @@ impl CommitRule for CommitPolicy {
         })
     }
 
+    /// Takes any member's update of their own leaf, a Commit of nothing else,
+    /// where the DuckCount API stored it with nobody departed, as
+    /// `POST /groups/{uuid}/commits/update` stores every one: only a member's
+    /// own Commits replace their leaf key. Stored with departed members, it
+    /// would be taken in place of their removal, and is judged as any other
+    /// Commit is, see `allows`.
+    fn allows_self_update(&self, _committer: &Member, _roster: &Roster) -> bool {
+        self.departed_uuids.is_empty()
+    }
+
     /// Takes no resync stored with departed members, which no resync removes:
     /// the server names them only with a removal of the departed committed by
     /// a member, see `allows`.
@@ -55,20 +67,20 @@ impl CommitRule for CommitPolicy {
 /// held by exactly those members. That is what lets a departed member be cut
 /// off while the creator's phone is offline, and nothing more: no other
 /// member adds anybody, removes anybody still in the group, or changes what
-/// the group context holds. A Commit removing nobody is refused too: every
-/// Commit takes the one epoch the DuckCount API stores a Commit for, which
-/// the creator's next change would otherwise have, and a member removing
-/// nobody has no reason to.
+/// the group context holds. Where `policy` names nobody, any member's update
+/// of their own leaf, which changes none of that, is taken before this is
+/// asked, see `allows_self_update`.
 ///
 /// The members named are the ones the DuckCount API stored the Commit with,
 /// once it had checked they had departed, and which it counts as removed by
-/// it from then on. A Commit removing only some of them would leave in the
-/// tree the leaf of a member the server no longer lists as departed, which
-/// nobody could then remove, so it is refused as one removing somebody else
-/// is. The server names nobody with any other message, so a Commit it stored
-/// any other way is refused whatever it removes. Each user holds one leaf, so
-/// comparing the users removed compares the leaves; the order they are named
-/// in does not matter, nor a user named twice.
+/// it from then on. A Commit removing only some of them, or nobody, as an
+/// update does, would leave in the tree the leaf of a member the server no
+/// longer lists as departed, which nobody could then remove, so it is refused
+/// as one removing somebody else is. The server names nobody with any other
+/// message, so a Commit it stored any other way, an update aside, is refused
+/// whatever it removes. Each user holds one leaf, so comparing the users
+/// removed compares the leaves; the order they are named in does not matter,
+/// nor a user named twice.
 ///
 /// The update path every Commit carries gives its committer a new leaf, which
 /// has to name them and hold the signature key their leaf had, see

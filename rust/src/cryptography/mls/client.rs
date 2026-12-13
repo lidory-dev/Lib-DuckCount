@@ -726,20 +726,22 @@ impl MlsClient {
     /// may read: it hands it none of the group's older content keys, whatever
     /// [`GroupRejoin::is_signer_pinned`] says, and seals nothing new under the
     /// key of the epoch it is in. In a group the DuckCount API holds, any
-    /// member may remove the departed, see [`CommitPolicy`], so a removal one
-    /// of them made may never have reached the creator, and the server can
-    /// then hold the creator in this device's fork: what they send confirms
-    /// nothing alone. The group is confirmed only once this device has read a
-    /// Commit or an application message from every member the group holds,
-    /// each pinned before the rejoin, as after a log-out the copy of every pin
-    /// the host put back pins them, see [`check_pin_copy`](Self::check_pin_copy):
-    /// a departed member holds it back until somebody removes them. Whoever
-    /// made a removal is past the epoch it ended, and refuses this device's
-    /// Commit unless it is for the epoch they are in. Even that falls short
-    /// where another member, logged out across that removal too, rejoined the
-    /// same fork. A resync confirms nothing, a Commit leaving the members as
-    /// they were counting as one, nor does a pin taken from the rejoined
-    /// group, as [`MlsGroup::pin_member`] takes one: it is its signer's word.
+    /// member may remove the departed or update their own leaf, see
+    /// [`CommitPolicy`], so a Commit one of them made may never have reached
+    /// the creator, and the server can then hold the creator in this device's
+    /// fork: what they send confirms nothing alone. The group is confirmed
+    /// only once this device has read a Commit or an application message from
+    /// every member the group holds, each pinned before the rejoin, as after a
+    /// log-out the copy of every pin the host put back pins them, see
+    /// [`check_pin_copy`](Self::check_pin_copy): a departed member holds it
+    /// back until somebody removes them. Whoever made a removal or an update
+    /// is past the epoch it ended, and refuses this device's Commit unless it
+    /// is for the epoch they are in. Even that falls short where another
+    /// member, logged out across that Commit too, rejoined the same fork. A
+    /// resync confirms nothing, a Commit leaving the members as they were
+    /// counting as one, an update included, nor does a pin taken from the
+    /// rejoined group, as [`MlsGroup::pin_member`] takes one: it is its
+    /// signer's word.
     ///
     /// Every leaf of the tree is then checked against the key pinned for whom
     /// it names, as on a join. Nobody is pinned, as on a join that pins
