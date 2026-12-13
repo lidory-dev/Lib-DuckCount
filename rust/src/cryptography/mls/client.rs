@@ -18,7 +18,7 @@ use lidory_crypto_core::mls::{
 };
 use lidory_crypto_core::signatures::error::MlsError;
 #[cfg(doc)]
-use lidory_crypto_core::signatures::fingerprint::safety_number;
+use lidory_crypto_core::signatures::{fingerprint::safety_number, suite::CIPHER_SUITE};
 
 #[cfg(doc)]
 use crate::cryptography::mls::config::LAST_RESORT_GRACE;
@@ -624,9 +624,11 @@ impl MlsClient {
     ///   group may store.
     /// * `MlsError::InvalidMessage` - If the Welcome is longer than
     ///   [`max_tree_message_len`] allows for [`MAX_GROUP_MEMBERS`] members,
-    ///   cannot be parsed, carries a tree past its bounds or a group context
-    ///   past [`MAX_GROUP_CONTEXT_LEN`], see [`tree_bounds`], or puts the group
-    ///   at an epoch past 2^32 - 1, which no real group reaches.
+    ///   cannot be parsed, names another cipher suite than [`CIPHER_SUITE`]
+    ///   or carries a GroupInfo that does, carries a tree past its bounds or a
+    ///   group context past [`MAX_GROUP_CONTEXT_LEN`], see [`tree_bounds`], or
+    ///   puts the group at an epoch past 2^32 - 1, which no real group
+    ///   reaches.
     /// * `MlsError::UnexpectedGroupId` - If the group's id is not the one
     ///   derived for `expected_group_uuid`.
     /// * `MlsError::IdentityKeyMismatch` - If a member's signature key differs
@@ -847,13 +849,13 @@ impl MlsClient {
     ///
     /// * `MlsError::InvalidMessage` - If `group_info` is longer than
     ///   [`max_tree_message_len`] allows for [`MAX_GROUP_MEMBERS`] members,
-    ///   cannot be parsed, is not a GroupInfo, carries no ratchet tree or no
-    ///   key to build an external commit with, as one
-    ///   [`MlsGroup::rejoin_group_info`] exports always does, carries a tree
-    ///   past its bounds, see [`tree_bounds`], or a group context past
-    ///   [`MAX_GROUP_CONTEXT_LEN`], or is for an epoch other than
-    ///   `expected_epoch`, or below the floor above, or past 2^32 - 1, which
-    ///   no real group reaches. Nothing is deleted.
+    ///   cannot be parsed, is not a GroupInfo, is of another cipher suite than
+    ///   [`CIPHER_SUITE`], carries no ratchet tree or no key to build an
+    ///   external commit with, as one [`MlsGroup::rejoin_group_info`] exports
+    ///   always does, carries a tree past its bounds, see [`tree_bounds`], or
+    ///   a group context past [`MAX_GROUP_CONTEXT_LEN`], or is for an epoch
+    ///   other than `expected_epoch`, or below the floor above, or past
+    ///   2^32 - 1, which no real group reaches. Nothing is deleted.
     /// * `MlsError::UnexpectedGroupId` - If the group's id is not the one
     ///   derived for `expected_group_uuid`. Nothing is deleted.
     /// * `MlsError::TooManyMembers` - If the tree holds more than

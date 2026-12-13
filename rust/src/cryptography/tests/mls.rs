@@ -2791,9 +2791,10 @@ mod tests {
     }
 
     /// Every group and key package a client stores is of the core's one
-    /// suite, so a core speaking another would leave them all unusable.
+    /// suite, mls-rs's hybrid 65100, so a core speaking another would leave
+    /// them all unusable.
     #[test]
-    fn test_the_cipher_suite_is_x_wing() {
+    fn test_the_cipher_suite_is_mls_rs_hybrid_65100() {
         assert_eq!(u16::from(CIPHER_SUITE), 65100);
     }
 

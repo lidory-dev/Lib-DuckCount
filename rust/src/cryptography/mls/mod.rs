@@ -15,11 +15,14 @@
 //!
 //! # Cipher suite
 //!
-//! Exactly one cipher suite is enabled: [`CIPHER_SUITE`], the X-Wing hybrid of
-//! ML-KEM-768 and X25519. Confidentiality survives a break of *either*
+//! Exactly one cipher suite is built: [`CIPHER_SUITE`], `CipherSuite(65100)`,
+//! mls-rs's experimental hybrid of ML-KEM-768 and DHKEM(X25519), which does
+//! not interoperate with X-Wing. Confidentiality survives a break of *either*
 //! primitive, which is what protects today's traffic against a
-//! harvest-now-decrypt-later adversary. Enabling a single suite also means a
-//! peer cannot negotiate a group down onto a classical one.
+//! harvest-now-decrypt-later adversary. lidory-crypto-core's crypto provider
+//! builds no other suite, and a Welcome, or a GroupInfo, naming another is
+//! refused before anything is opened under it, so a peer cannot steer a group
+//! onto a classical one.
 //!
 //! # Single active client per user
 //!
