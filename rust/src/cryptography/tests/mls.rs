@@ -1085,7 +1085,8 @@ mod tests {
         // her name or under that of somebody outside the group. Alice, the
         // creator, has her pinned, Bob nobody. Stored with nobody departed, it
         // is held to her leaf, and refused with the same error by both, before
-        // any pin.
+        // any pin, as it is were Mallory the creator: the creator's update is
+        // held to their leaf too.
         let alice = TestUser::new();
         let bob = TestUser::new();
 
@@ -1121,16 +1122,21 @@ mod tests {
         for (user, member_group) in [(&alice, &group.alice_group), (&bob, &group.bob_group)] {
             let before = user.store.records();
 
-            for (change, commit) in &leaf_changes {
-                assert!(
-                    matches!(
-                        member_group
-                            .process_incoming_message(commit.clone(), created_by(&alice))
-                            .unwrap_err(),
-                        MlsError::UnauthorizedChange
-                    ),
-                    "an update changing {change} must be refused alike"
-                );
+            for (creator, policy) in [
+                ("Alice", created_by(&alice)),
+                ("Mallory", commit_policy(&group.mallory_uuid, &[])),
+            ] {
+                for (change, commit) in &leaf_changes {
+                    assert!(
+                        matches!(
+                            member_group
+                                .process_incoming_message(commit.clone(), policy.clone())
+                                .unwrap_err(),
+                            MlsError::UnauthorizedChange
+                        ),
+                        "an update changing {change} must be refused alike, {creator} the creator"
+                    );
+                }
             }
 
             assert_eq!(user.store.records(), before);
