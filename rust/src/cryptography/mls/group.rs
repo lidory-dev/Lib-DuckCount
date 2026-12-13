@@ -593,10 +593,10 @@ impl MlsGroup {
     /// one update after another through the update route until the group is
     /// back at the epoch the API lists as its `catch_up_epoch`, the one the
     /// last Commit taken back made, the API counting none of them against the
-    /// group's daily allowance: until then, a member whose device applied them
-    /// all cannot rejoin. What members sealed at the epochs the Commits taken
-    /// back made is lost to everybody for good: the catch-up gives back the
-    /// epoch numbers, not those keys. The messages route,
+    /// group's daily allowance: until then, a member whose device applied
+    /// every Commit taken back cannot rejoin. What members sealed at the
+    /// epochs the Commits taken back made is lost to everybody for good: the
+    /// catch-up gives back the epoch numbers, not those keys. The messages route,
     /// `POST /groups/{uuid}/messages`, refuses an update. On both, see the
     /// module documentation on concurrent commits. The update route wakes
     /// nobody: the members take the update at their next sync, the creator's
