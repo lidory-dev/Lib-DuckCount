@@ -3789,9 +3789,11 @@ mod tests {
     fn test_a_commit_refused_for_a_key_verified_since_is_taken_when_read_again() {
         // Carol pinned other keys for Dave and Bob than the ones Alice seats
         // Dave under and Bob's leaf holds. She refuses Alice's addition of
-        // Dave, naming him, and Bob's update, naming him, and takes each once
-        // she has pinned the key it holds, as after verifying it through
-        // another group.
+        // Dave, naming him, and Bob's update, naming him. Each is refused
+        // again once she has pinned yet another key, and taken once she has
+        // pinned the key it holds, as after verifying it through another
+        // group: the addition even though the group has moved past the epoch
+        // it makes, so that no key for Dave can be found.
         let alice = TestUser::new();
         let bob = TestUser::new();
         let carol = TestUser::new();
@@ -3800,6 +3802,7 @@ mod tests {
         let group_uuid = new_group_uuid();
         let groups = establish_group_as(&group_uuid, &alice, &[&bob, &carol]);
         let (alice_group, bob_group, carol_group) = (&groups[0], &groups[1], &groups[2]);
+        let epoch = carol_group.epoch().unwrap();
 
         let other_key = || TestUser::new().client.signature_public_key();
 
@@ -3827,28 +3830,42 @@ mod tests {
             .process_incoming_message(update.clone(), created_by(&alice))
             .unwrap();
 
+        // Carol's tree lacks Dave, and a GroupInfo of the epoch the addition
+        // makes can no longer be exported: there is no key of his to read.
+        let contents = carol
+            .client
+            .inspect_group_info(
+                alice_group.rejoin_group_info().unwrap(),
+                group_uuid.clone(),
+                Vec::new(),
+            )
+            .unwrap();
+
+        assert!(!member_uuids(carol_group).contains(&dave.uuid));
+        assert_eq!(contents.epoch, epoch + 2);
+
         for (user, commit) in [(&dave, addition.commit), (&bob, update)] {
-            let before = carol.store.records();
+            for key in [other_key(), user.client.signature_public_key()] {
+                let before = carol.store.records();
 
-            assert!(matches!(
-                carol_group
-                    .process_incoming_message(commit.clone(), created_by(&alice))
-                    .unwrap_err(),
-                MlsError::IdentityKeyMismatch(uuid) if uuid == user.uuid
-            ));
-            assert_eq!(carol.store.records(), before);
+                assert!(matches!(
+                    carol_group
+                        .process_incoming_message(commit.clone(), created_by(&alice))
+                        .unwrap_err(),
+                    MlsError::IdentityKeyMismatch(uuid) if uuid == user.uuid
+                ));
+                assert_eq!(carol.store.records(), before);
 
-            carol.client.clear_identity_pin(user.uuid.clone()).unwrap();
-            carol
-                .client
-                .pin_identity(user.uuid.clone(), user.client.signature_public_key())
-                .unwrap();
+                carol.client.clear_identity_pin(user.uuid.clone()).unwrap();
+                carol.client.pin_identity(user.uuid.clone(), key).unwrap();
+            }
 
             carol_group
                 .process_incoming_message(commit, created_by(&alice))
                 .unwrap();
         }
 
+        assert_eq!(carol_group.epoch().unwrap(), epoch + 2);
         assert_eq!(carol_group.epoch().unwrap(), alice_group.epoch().unwrap());
         assert_eq!(
             carol_group.content_key(group_uuid.clone()).unwrap(),

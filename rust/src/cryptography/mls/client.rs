@@ -1466,12 +1466,20 @@ impl MlsClient {
     /// member, so no tree or GroupInfo holds that key: there is no new key
     /// to read for them.
     ///
-    /// 1. The host reads the key the group holds for them, and compares it
-    ///    with the key that was pinned for them when the Commit was refused,
-    ///    which it records with the alert. Where [`MlsGroup::members`] holds
-    ///    them under another key than that one, the key to verify is the one
-    ///    it holds. Otherwise the host asks for a GroupInfo as for a rejoin,
-    ///    and reads it with
+    /// 1. The host records with the alert the key pinned for them when the
+    ///    Commit was refused. Where another key is pinned for them now, the
+    ///    user having verified it since, through another group or channel
+    ///    they share with that member, or a confirm here having stopped once
+    ///    it pinned the key, the host does not conclude there is nothing to
+    ///    verify, whether or not a key could be found: it reads the refused
+    ///    Commit again, which is taken where it holds them under the key
+    ///    pinned now and otherwise raises a fresh alert, recording that key,
+    ///    or it rejoins as in 3, as it must where it deleted the group
+    ///    already. Otherwise the host reads the key the group holds for them
+    ///    and compares it with the one pinned when the Commit was refused.
+    ///    Where [`MlsGroup::members`] holds them under another key than that
+    ///    one, the key to verify is the one it holds. Otherwise the host asks
+    ///    for a GroupInfo as for a rejoin, and reads it with
     ///    [`inspect_group_info`](Self::inspect_group_info), checking that it
     ///    is of the epoch the Commit makes, its `epoch` one past
     ///    [`MlsGroup::epoch`], and signed by a member other than the one the
@@ -1486,12 +1494,7 @@ impl MlsClient {
     ///    having taken the Commit, as nobody takes one giving its committer
     ///    another key, or where it holds them under the key pinned when the
     ///    Commit was refused, there is nothing to verify, and the pin stays,
-    ///    as in 4. Where the key found is the one pinned for them now but not
-    ///    then, the user having verified it since, through another group or
-    ///    channel they share with that member, there is nothing left to
-    ///    verify either: the host reads the refused Commit again, which now
-    ///    passes the pin, or rejoins as in 3, as it must where it deleted the
-    ///    group already.
+    ///    as in 4.
     /// 2. The user compares
     ///    [`safety_number_for_key`](Self::safety_number_for_key) for that key
     ///    with the safety number the member's device shows, see
@@ -1537,7 +1540,10 @@ impl MlsClient {
     ///
     /// A pin holds across every group: once it holds the new key, a group
     /// whose tree still holds the one cleared raises the same alert at that
-    /// member's next Commit there.
+    /// member's next Commit there. After a re-pin, the host reads again, as
+    /// in 1, the refused Commit of every other alert naming that member, in
+    /// groups and channels alike: each is taken where it holds the key now
+    /// pinned, and raises a fresh alert where it does not.
     ///
     /// [`MlsGroup::process_incoming_message`]: crate::cryptography::mls::group::MlsGroup::process_incoming_message
     /// [`MlsGroup::process_channel_message`]: crate::cryptography::mls::group::MlsGroup::process_channel_message
