@@ -51,16 +51,33 @@
 //! The member whose Commit was refused clears it, see
 //! [`clear_pending_commit`](MlsGroup::clear_pending_commit), and reads the one
 //! stored before it. The one exception is the creator replacing another
-//! member's Commit that their device refused: the server then stores the
-//! creator's after it, for the same epoch, and a member who refused the first
-//! applies the second. A member whose device applied the first, as members
-//! lacking the pin the creator's device refused it for do, cannot apply the
-//! second, a Commit for an epoch their group has left, which
+//! member's Commit that their device refused, through
+//! `POST /groups/{uuid}/commits/replacement`: the server takes back that
+//! Commit and every one stored after it, and stores the creator's in their
+//! place, for the epoch the first was for, so the group is one epoch past
+//! that one however many Commits it took back. A member who refused the
+//! first applies the creator's. A member whose device applied the first, as
+//! members lacking the pin the creator's device refused it for do, cannot
+//! apply the creator's, a Commit for an epoch their group has left, which
 //! [`process_incoming_message`](MlsGroup::process_incoming_message) refuses
 //! with `MlsError::ProtocolFailed`: their group is under keys the first's
 //! committer shares and the creator's group lacks. Their host writes nothing
 //! more to it, deletes it and rejoins it, see
 //! [`MlsClient::rejoin_group`](crate::cryptography::mls::client::MlsClient::rejoin_group).
+//!
+//! Such a member's floor stays the highest epoch their device applied, the
+//! one it deletes the group at and its `min_epoch`, never lowered on the
+//! server's word: they rejoin only from a GroupInfo of that epoch or a later
+//! one. Where the server took back one Commit, the creator's makes that
+//! epoch again. Where it took back several, the group is below it, and the
+//! creator's device commits updates of its own leaf, see
+//! [`update`](MlsGroup::update), one after another until the group is back
+//! there: the DuckCount API lists that epoch as the group's `catch_up_epoch`
+//! until a Commit brings the group to it, and meanwhile counts none of the
+//! creator's updates against the group's daily allowance. Until then every
+//! rejoin fails with `MlsError::InvalidMessage`, a GroupInfo below the
+//! floor, and the host keeps its rejoin request and waits for a later
+//! GroupInfo, which is no failure for good.
 //!
 //! That order is observable and identical for everyone, since
 //! `GET /groups/{uuid}/messages` returns rows by ascending id. Processing them
@@ -549,7 +566,14 @@ impl MlsGroup {
     /// `POST /groups/{uuid}/commits/update`, with nobody departed, as the one
     /// Commit of the epoch the group is in, and through
     /// `POST /groups/{uuid}/commits/replacement` when the creator's device
-    /// replaces a Commit it refused and has nobody to remove with it.
+    /// replaces a Commit it refused and has nobody to remove with it. After a
+    /// replacement that took back several Commits, the creator's device sends
+    /// one update after another through the update route until the group is
+    /// back at the epoch the API lists as its `catch_up_epoch`, the one the
+    /// last Commit taken back made, the API counting none of them against the
+    /// group's daily allowance: until then, members whose devices applied the
+    /// Commits taken back cannot rejoin, see the module documentation on
+    /// concurrent commits.
     /// `POST /groups/{uuid}/messages` refuses it, see the module documentation
     /// on concurrent commits. The update route wakes nobody: the members take
     /// the update at their next sync, the creator's device among them, which,
@@ -818,8 +842,9 @@ impl MlsGroup {
     ///   outside it, carrying a proposal of a type some member does not
     ///   support, as any custom one is, or a Commit for an epoch the group
     ///   has left: the creator's replacing one this device applied, after
-    ///   which the host deletes the group and rejoins it, see the module
-    ///   documentation on concurrent commits.
+    ///   which the host deletes the group and rejoins it from a GroupInfo of
+    ///   the epoch it was at or a later one, see the module documentation on
+    ///   concurrent commits.
     /// * `MlsError::StorageFailed` - If the resulting state cannot be stored.
     /// * `MlsError::StorageIntegrityFailed` - If the pin map or the identity
     ///   record is missing or fails authentication, or the map was rolled

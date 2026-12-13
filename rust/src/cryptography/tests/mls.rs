@@ -593,6 +593,118 @@ mod tests {
     }
 
     #[test]
+    fn test_a_member_who_took_two_commits_the_creator_replaced_rejoins_once_the_group_is_back() {
+        // As above, but Carol commits an update of her own on top of Bob's
+        // before Alice replaces his: Alice's Commit takes the group one epoch
+        // past the one it is for, below the floor Carol keeps, and Carol
+        // rejoins only once an update of Alice's brings it back there.
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+        let carol = TestUser::new();
+
+        let group_uuid = new_group_uuid();
+        let groups = establish_group_as(&group_uuid, &alice, &[&bob, &carol]);
+        let (alice_group, bob_group, carol_group) = (&groups[0], &groups[1], &groups[2]);
+
+        alice.client.clear_identity_pin(bob.uuid.clone()).unwrap();
+        alice
+            .client
+            .pin_identity(
+                bob.uuid.clone(),
+                TestUser::new().client.signature_public_key(),
+            )
+            .unwrap();
+
+        let epoch = alice_group.epoch().unwrap();
+        let bob_update = bob_group.update().unwrap();
+        accept(bob_group);
+
+        assert!(matches!(
+            alice_group
+                .process_incoming_message(bob_update.clone(), created_by(&alice))
+                .unwrap_err(),
+            MlsError::IdentityKeyMismatch(uuid) if uuid == bob.uuid
+        ));
+        carol_group
+            .process_incoming_message(bob_update, created_by(&alice))
+            .unwrap();
+
+        let carol_update = carol_group.update().unwrap();
+        accept(carol_group);
+        bob_group
+            .process_incoming_message(carol_update, created_by(&alice))
+            .unwrap();
+
+        assert_eq!(carol_group.epoch().unwrap(), epoch + 2);
+
+        let removal = alice_group.remove_members(vec![bob.uuid.clone()]).unwrap();
+        accept(alice_group);
+
+        assert_eq!(alice_group.epoch().unwrap(), epoch + 1);
+        assert!(matches!(
+            carol_group
+                .process_incoming_message(removal, created_by(&alice))
+                .unwrap_err(),
+            MlsError::ProtocolFailed(_)
+        ));
+
+        carol
+            .client
+            .delete_group(carol_group.mls_group_id().unwrap())
+            .unwrap();
+
+        let rejoin = |group_info: Vec<u8>, expected_epoch: u64, min_epoch: u64| {
+            carol.client.rejoin_group(
+                group_info,
+                group_uuid.clone(),
+                expected_epoch,
+                min_epoch,
+                uuids(&[&alice]),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+
+        // Below the epoch Carol applied, whether her host passes it as the
+        // floor or the record of the deletion holds it alone.
+        let group_info = alice_group.rejoin_group_info().unwrap();
+
+        for min_epoch in [epoch + 2, epoch + 1] {
+            assert!(matches!(
+                rejoin(group_info.clone(), epoch + 1, min_epoch).unwrap_err(),
+                MlsError::InvalidMessage
+            ));
+        }
+
+        alice_group.update().unwrap();
+        accept(alice_group);
+
+        let rejoined = rejoin(
+            alice_group.rejoin_group_info().unwrap(),
+            epoch + 2,
+            epoch + 2,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            alice_group
+                .process_incoming_message(rejoined.commit, created_by(&alice))
+                .unwrap(),
+            ProcessedMessage::Commit { committer_user_uuid, .. }
+                if committer_user_uuid == Some(carol.uuid.clone())
+        ));
+
+        let carol_group = carol.client.load_group(rejoined.mls_group_id).unwrap();
+
+        assert_eq!(carol_group.epoch().unwrap(), epoch + 3);
+        assert_eq!(alice_group.epoch().unwrap(), epoch + 3);
+        assert_eq!(
+            carol_group.content_key(group_uuid.clone()).unwrap(),
+            alice_group.content_key(group_uuid).unwrap()
+        );
+    }
+
+    #[test]
     fn test_an_addition_by_anybody_but_the_creator_is_refused_and_nothing_stored() {
         // Bob, a member, commits a stranger in, while Alice, the creator, has
         // his removal pending. Dave has left, which lets Bob remove him, and
