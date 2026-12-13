@@ -79,6 +79,20 @@
 //! floor, and the host keeps its rejoin request and waits for a later
 //! GroupInfo, which is no failure for good.
 //!
+//! What such members wrote while the Commits taken back stood is lost: every
+//! version and deletion flag they sealed under the content key of an epoch
+//! one of those Commits made, see [`content_key`](MlsGroup::content_key), is
+//! unreadable to everybody, an existing expense whose latest version it is
+//! included. The creator's device never held those keys, the server deletes
+//! the key links and key copies it holds for them as it takes the Commits
+//! back, and the numbers of those epochs name keys of the creator's branch
+//! from then on. Where the server took back one Commit, what such a member
+//! writes after the replacement and before reading the creator's Commit is
+//! taken under the same number, and lost alike. Where only the creator's
+//! device refused the first Commit, as when only the creator pinned another
+//! key for its committer, every member but the creator loses what they
+//! wrote for as long as the creator took to replace it.
+//!
 //! That order is observable and identical for everyone, since
 //! `GET /groups/{uuid}/messages` returns rows by ascending id. Processing them
 //! strictly in that order is therefore all a client has to do. If a Commit
@@ -572,8 +586,9 @@ impl MlsGroup {
     /// back at the epoch the API lists as its `catch_up_epoch`, the one the
     /// last Commit taken back made, the API counting none of them against the
     /// group's daily allowance: until then, members whose devices applied the
-    /// Commits taken back cannot rejoin, see the module documentation on
-    /// concurrent commits.
+    /// Commits taken back cannot rejoin, and what they sealed at the epochs
+    /// those Commits made is lost to everybody, see the module documentation
+    /// on concurrent commits.
     /// `POST /groups/{uuid}/messages` refuses it, see the module documentation
     /// on concurrent commits. The update route wakes nobody: the members take
     /// the update at their next sync, the creator's device among them, which,
