@@ -530,17 +530,30 @@ impl MlsGroup {
     /// last-resort key package, see [`WelcomeInspection::from_last_resort`],
     /// and it heals this user once the server stores it and the members take
     /// it. Only against a copy that just reads, though: whoever made it holds
-    /// this user's signature key, which never changes, and an update of theirs
-    /// the server stores first leaves this user out of the group, this user's
-    /// own then refused for its epoch.
+    /// this user's signature key, which never changes, and takes this user's
+    /// leaf, leaving them out of the group, with an update of theirs the
+    /// server stores first, this user's own then refused for its epoch, or,
+    /// even once this user's is taken, with a resync from a GroupInfo of the
+    /// epoch the group is in, see [`MlsClient::rejoin_group`], which members
+    /// take wherever the server stored it with nobody departed, see
+    /// [`CommitPolicy`].
     ///
     /// The DuckCount API stores it through
     /// `POST /groups/{uuid}/commits/update`, with nobody departed, as the one
     /// Commit of the epoch the group is in, and through
     /// `POST /groups/{uuid}/commits/replacement` when the creator's device
-    /// replaces a Commit nobody could apply and has nobody to remove with it.
+    /// replaces a Commit it refused and has nobody to remove with it.
     /// `POST /groups/{uuid}/messages` refuses it, see the module documentation
-    /// on concurrent commits.
+    /// on concurrent commits. The update route wakes nobody: the members take
+    /// the update at their next sync, the creator's device among them, which,
+    /// should it refuse it, replaces it only then, and the GroupInfos members
+    /// exported for the epoch before, see
+    /// [`rejoin_group_info`](Self::rejoin_group_info), which the server drops
+    /// as it stores the update, are exported again for the new epoch at their
+    /// next sync, a member rejoining meanwhile waiting for one. A creator's
+    /// device on a build whose library refuses every member's update would
+    /// replace it, removing this user: the DuckCount API releases the route
+    /// only once every build it lets in takes them.
     ///
     /// Members holding to a commit policy, see
     /// [`process_incoming_message`](Self::process_incoming_message), take it
@@ -554,6 +567,7 @@ impl MlsGroup {
     /// it, so a host sends none in a channel.
     ///
     /// [`WelcomeInspection::from_last_resort`]: crate::cryptography::mls::types::WelcomeInspection::from_last_resort
+    /// [`MlsClient::rejoin_group`]: crate::cryptography::mls::client::MlsClient::rejoin_group
     ///
     /// # Returns
     ///

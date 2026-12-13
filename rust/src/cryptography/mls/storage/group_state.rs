@@ -29,14 +29,16 @@ pub(crate) const MAX_GROUP_STATE_LEN: usize = 512 * 1024;
 /// past two, see [`GroupStateLimits::max_len`].
 ///
 /// A group's state grows with its members too: each member keeps the whole
-/// ratchet tree, some 3 KB a member where only the creator commits, as in a
-/// group the DuckCount API holds whose other members never had a departed
-/// member to remove, and 4 KB where every member has committed once, and a
-/// Commit pending takes some 8 KB a member more, see
-/// [`COMMIT_ROOM_PER_MEMBER`]. Twelve KiB a member leaves a group whose
-/// creator alone commits as much room for skipped keys at rest as a group of
-/// two has, some 480 KB, up to a hundred, and one whose every member has
-/// committed some 375 KB at a hundred.
+/// ratchet tree, some 3 KB a member in a group only its creator has
+/// committed to yet, and 4 KB once every member has committed, as every
+/// member of a group the DuckCount API holds does with the update the host
+/// sends from time to time, see
+/// [`MlsGroup::update`](crate::cryptography::mls::group::MlsGroup::update),
+/// and a Commit pending takes some 8 KB a member more, see
+/// [`COMMIT_ROOM_PER_MEMBER`]. Twelve KiB a member leaves a group whose every
+/// member has committed some 375 KB of room for skipped keys at rest at a
+/// hundred, and one only its creator has committed to as much as a group of
+/// two has, some 480 KB, up to a hundred.
 pub(crate) const MAX_GROUP_STATE_LEN_PER_MEMBER: usize = 12 * 1024;
 
 /// How much of what a group may store is kept for the Commit it builds, for
