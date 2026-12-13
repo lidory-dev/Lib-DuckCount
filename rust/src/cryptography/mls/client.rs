@@ -1523,9 +1523,17 @@ impl MlsClient {
     ///    stores through `POST /groups/{uuid}/commits/replacement` in place of
     ///    the one refused and every one stored after it, and refuses for its
     ///    epoch through `DELETE /groups/{uuid}/members`. A member whose device
-    ///    took the Commit replaced then deletes the group and rejoins it, see
-    ///    the [`group`](crate::cryptography::mls::group) module documentation
-    ///    on concurrent commits. A channel is deleted.
+    ///    took the Commit replaced then deletes the group and rejoins it from
+    ///    a GroupInfo of the highest epoch their device applied or a later
+    ///    one, see the [`group`](crate::cryptography::mls::group) module
+    ///    documentation on concurrent commits. Where the server took back
+    ///    several Commits, the creator's device then commits updates until
+    ///    the group is back at that epoch, which the DuckCount API lists as
+    ///    the group's `catch_up_epoch`, and until then such a rejoin fails
+    ///    with `MlsError::InvalidMessage` and the host waits. What those
+    ///    members wrote at the epochs the Commits taken back made is lost to
+    ///    everybody, so the creator's device replaces the Commit as soon as
+    ///    the user decides. A channel is deleted.
     ///
     /// A pin holds across every group: once it holds the new key, a group
     /// whose tree still holds the one cleared raises the same alert at that
