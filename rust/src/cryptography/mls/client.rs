@@ -925,8 +925,8 @@ impl MlsClient {
     /// GroupInfo as it does for a rejoin, one another member exports, see
     /// [`MlsGroup::rejoin_group_info`], and checks that it is of the epoch
     /// that Commit makes and signed by a member of the group other than the
-    /// one the alert names before it shows the user the key read from it:
-    /// nothing else ties the GroupInfo to that Commit.
+    /// one the alert names before it goes by the key read from it: nothing
+    /// else ties the GroupInfo to that Commit.
     ///
     /// It runs every check [`rejoin_group`](Self::rejoin_group) runs on its
     /// GroupInfo before it builds anything, but those tied to what a rejoin
@@ -1467,37 +1467,38 @@ impl MlsClient {
     /// to read for them.
     ///
     /// 1. The host records with the alert the key pinned for them when the
-    ///    Commit was refused. Where another key is pinned for them now, the
-    ///    user having verified it since, through another group or channel
-    ///    they share with that member, or a confirm here having stopped once
-    ///    it pinned the key, the host does not conclude there is nothing to
-    ///    verify, whether or not a key could be found. While it still holds
-    ///    the group, it reads the refused Commit again, which is taken where
-    ///    it holds them under the key pinned now and otherwise raises a fresh
-    ///    alert, recording that key: only that read tells which, and a
-    ///    rejoin, the group deleted first, fails from every GroupInfo of a
-    ///    group seating them under yet another key. Only where it deleted the
-    ///    group already does it rejoin as in 3, a channel being made again
-    ///    instead. In any other case the host reads the key the group holds
-    ///    for them and compares it with the one pinned when the Commit was
-    ///    refused. Where [`MlsGroup::members`] holds them under another key
-    ///    than that one, the key to verify is the one it holds. Otherwise the
-    ///    host asks for a GroupInfo as for a rejoin, and reads it with
+    ///    Commit was refused, and reads the key the group holds for them.
+    ///    Where [`MlsGroup::members`] holds them under another key than that
+    ///    one, the key read is the one it holds. Otherwise the host asks for
+    ///    a GroupInfo as for a rejoin, and reads it with
     ///    [`inspect_group_info`](Self::inspect_group_info), checking that it
     ///    is of the epoch the Commit makes, its `epoch` one past
     ///    [`MlsGroup::epoch`], and signed by a member other than the one the
     ///    alert names, its `signer_user_uuid` among [`MlsGroup::members`],
-    ///    before it shows the key. That ties the key to the Commit: the
-    ///    server can serve only GroupInfos members signed, and no member
-    ///    signs one of another branch of the group in that epoch unless a
-    ///    member committed one. A GroupInfo of another epoch, or another
-    ///    signer, may hold another key for them than the Commit does, and is
-    ///    not shown. Where none so checked can be had, the group having moved
-    ///    past that epoch, whose GroupInfos the server then drops, or nobody
-    ///    having taken the Commit, as nobody takes one giving its committer
-    ///    another key, or where it holds them under the key pinned when the
-    ///    Commit was refused, there is nothing to verify, and the pin stays,
-    ///    as in 4.
+    ///    before it takes the key it holds for them. That ties the key to the
+    ///    Commit: the server can serve only GroupInfos members signed, and no
+    ///    member signs one of another branch of the group in that epoch
+    ///    unless a member committed one. A GroupInfo of another epoch, or
+    ///    another signer, may hold another key for them than the Commit does,
+    ///    and is passed over. None so checked can be had once the group moved
+    ///    past that epoch, whose GroupInfos the server then drops, or where
+    ///    nobody took the Commit, as nobody takes one giving its committer
+    ///    another key. A key read that is the one pinned when the Commit was
+    ///    refused leaves nothing to verify, and the pin stays, as in 4. One
+    ///    pinned for them now instead, the user having verified it since,
+    ///    through another group or channel they share with that member, or a
+    ///    confirm here having stopped once it pinned it, needs no digits: the
+    ///    host deletes the group and rejoins it as in 3. Any other key read
+    ///    is the key to verify. Where no key can be read, there is nothing to
+    ///    verify, and the pin stays, as in 4, unless another key is pinned
+    ///    for them now than then. The host then rejoins as in 3 where it
+    ///    deleted the group already, a channel being made again instead, and
+    ///    otherwise reads the refused Commit again, which is taken where it
+    ///    holds them under the key pinned now and raises a fresh alert,
+    ///    recording that key, where it does not: no key having been read,
+    ///    only that read tells which, and a rejoin, the group deleted first,
+    ///    would fail from every GroupInfo of a group seating them under yet
+    ///    another key.
     /// 2. The user compares
     ///    [`safety_number_for_key`](Self::safety_number_for_key) for that key
     ///    with the safety number the member's device shows, see
