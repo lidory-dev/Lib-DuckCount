@@ -69,15 +69,19 @@
 //! one it deletes the group at and its `min_epoch`, never lowered on the
 //! server's word: they rejoin only from a GroupInfo of that epoch or a later
 //! one. Where the server took back one Commit, the creator's makes that
-//! epoch again. Where it took back several, the group is below it, and the
-//! creator's device commits updates of its own leaf, see
+//! epoch again. Where it took back several, the group may be below it, and
+//! the creator's device commits updates of its own leaf, see
 //! [`update`](MlsGroup::update), one after another until the group is back
-//! there: the DuckCount API lists that epoch as the group's `catch_up_epoch`
-//! until a Commit brings the group to it, and meanwhile counts none of the
-//! creator's updates against the group's daily allowance. Until then every
-//! rejoin fails with `MlsError::InvalidMessage`, a GroupInfo below the
-//! floor, and the host keeps its rejoin request and waits for a later
-//! GroupInfo, which is no failure for good.
+//! at the epoch the last Commit taken back made: the DuckCount API lists
+//! that epoch as the group's `catch_up_epoch` until a Commit brings the
+//! group to it, and meanwhile counts none of the creator's updates against
+//! the group's daily allowance. Until the group is back at their floor, a
+//! member above the group's epoch has every rejoin fail with
+//! `MlsError::InvalidMessage`, a GroupInfo below the floor, and the host
+//! keeps its rejoin request and waits for a later GroupInfo, which is no
+//! failure for good. A member whose device applied only the first of those
+//! Commits is at the group's epoch at once, so their floor does not hold
+//! their rejoin back.
 //!
 //! What such members wrote while the Commits taken back stood is lost: every
 //! version and deletion flag they sealed under the content key of an epoch
