@@ -495,6 +495,104 @@ mod tests {
     }
 
     #[test]
+    fn test_a_member_who_took_a_commit_the_creator_replaced_rejoins() {
+        // Alice, the creator, pinned another key for Bob, and refuses his
+        // update, which Carol takes. Alice replaces it with his removal, for
+        // the epoch she is in, which Carol, past it, refuses: she deletes the
+        // group and rejoins it.
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+        let carol = TestUser::new();
+
+        let group_uuid = new_group_uuid();
+        let groups = establish_group_as(&group_uuid, &alice, &[&bob, &carol]);
+        let (alice_group, bob_group, carol_group) = (&groups[0], &groups[1], &groups[2]);
+
+        alice.client.clear_identity_pin(bob.uuid.clone()).unwrap();
+        alice
+            .client
+            .pin_identity(
+                bob.uuid.clone(),
+                TestUser::new().client.signature_public_key(),
+            )
+            .unwrap();
+
+        let epoch = alice_group.epoch().unwrap();
+        let update = bob_group.update().unwrap();
+        accept(bob_group);
+
+        assert!(matches!(
+            alice_group
+                .process_incoming_message(update.clone(), created_by(&alice))
+                .unwrap_err(),
+            MlsError::IdentityKeyMismatch(uuid) if uuid == bob.uuid
+        ));
+        carol_group
+            .process_incoming_message(update, created_by(&alice))
+            .unwrap();
+
+        let removal = alice_group.remove_members(vec![bob.uuid.clone()]).unwrap();
+        assert_eq!(
+            MlsMessage::from_bytes(&removal).unwrap().epoch(),
+            Some(epoch)
+        );
+        accept(alice_group);
+
+        let before = carol.store.records();
+        assert!(matches!(
+            carol_group
+                .process_incoming_message(removal, created_by(&alice))
+                .unwrap_err(),
+            MlsError::ProtocolFailed(_)
+        ));
+        assert_eq!(carol.store.records(), before);
+
+        // Carol's group is at the epoch the server counts, under keys Bob
+        // holds and Alice's group is not.
+        assert_eq!(carol_group.epoch().unwrap(), alice_group.epoch().unwrap());
+        assert_eq!(
+            carol_group.content_key(group_uuid.clone()).unwrap(),
+            bob_group.content_key(group_uuid.clone()).unwrap()
+        );
+        assert_ne!(
+            carol_group.content_key(group_uuid.clone()).unwrap(),
+            alice_group.content_key(group_uuid.clone()).unwrap()
+        );
+
+        carol
+            .client
+            .delete_group(carol_group.mls_group_id().unwrap())
+            .unwrap();
+
+        let rejoin = carol
+            .client
+            .rejoin_group(
+                alice_group.rejoin_group_info().unwrap(),
+                group_uuid.clone(),
+                epoch + 1,
+                epoch + 1,
+                uuids(&[&alice]),
+                Vec::new(),
+                Vec::new(),
+            )
+            .unwrap();
+
+        assert!(matches!(
+            alice_group
+                .process_incoming_message(rejoin.commit, created_by(&alice))
+                .unwrap(),
+            ProcessedMessage::Commit { committer_user_uuid, .. }
+                if committer_user_uuid == Some(carol.uuid.clone())
+        ));
+
+        let carol_group = carol.client.load_group(rejoin.mls_group_id).unwrap();
+        assert_eq!(
+            carol_group.content_key(group_uuid.clone()).unwrap(),
+            alice_group.content_key(group_uuid).unwrap()
+        );
+    }
+
+    #[test]
     fn test_an_addition_by_anybody_but_the_creator_is_refused_and_nothing_stored() {
         // Bob, a member, commits a stranger in, while Alice, the creator, has
         // his removal pending. Dave has left, which lets Bob remove him, and

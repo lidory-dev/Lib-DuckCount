@@ -53,7 +53,14 @@
 //! stored before it. The one exception is the creator replacing another
 //! member's Commit that their device refused: the server then stores the
 //! creator's after it, for the same epoch, and a member who refused the first
-//! applies the second.
+//! applies the second. A member whose device applied the first, as members
+//! lacking the pin the creator's device refused it for do, cannot apply the
+//! second, a Commit for an epoch their group has left, which
+//! [`process_incoming_message`](MlsGroup::process_incoming_message) refuses
+//! with `MlsError::ProtocolFailed`: their group is under keys the first's
+//! committer shares and the creator's group lacks. Their host writes nothing
+//! more to it, deletes it and rejoins it, see
+//! [`MlsClient::rejoin_group`](crate::cryptography::mls::client::MlsClient::rejoin_group).
 //!
 //! That order is observable and identical for everyone, since
 //! `GET /groups/{uuid}/messages` returns rows by ascending id. Processing them
@@ -809,7 +816,10 @@ impl MlsGroup {
     ///   epoch other than the one it is in, as a second one built from the
     ///   GroupInfo another was is, or a Commit, from within the group or
     ///   outside it, carrying a proposal of a type some member does not
-    ///   support, as any custom one is.
+    ///   support, as any custom one is, or a Commit for an epoch the group
+    ///   has left: the creator's replacing one this device applied, after
+    ///   which the host deletes the group and rejoins it, see the module
+    ///   documentation on concurrent commits.
     /// * `MlsError::StorageFailed` - If the resulting state cannot be stored.
     /// * `MlsError::StorageIntegrityFailed` - If the pin map or the identity
     ///   record is missing or fails authentication, or the map was rolled
