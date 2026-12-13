@@ -1471,15 +1471,18 @@ impl MlsClient {
     ///    user having verified it since, through another group or channel
     ///    they share with that member, or a confirm here having stopped once
     ///    it pinned the key, the host does not conclude there is nothing to
-    ///    verify, whether or not a key could be found: it reads the refused
-    ///    Commit again, which is taken where it holds them under the key
-    ///    pinned now and otherwise raises a fresh alert, recording that key,
-    ///    or it rejoins as in 3, as it must where it deleted the group
-    ///    already. Otherwise the host reads the key the group holds for them
-    ///    and compares it with the one pinned when the Commit was refused.
-    ///    Where [`MlsGroup::members`] holds them under another key than that
-    ///    one, the key to verify is the one it holds. Otherwise the host asks
-    ///    for a GroupInfo as for a rejoin, and reads it with
+    ///    verify, whether or not a key could be found. While it still holds
+    ///    the group, it reads the refused Commit again, which is taken where
+    ///    it holds them under the key pinned now and otherwise raises a fresh
+    ///    alert, recording that key: only that read tells which, and a
+    ///    rejoin, the group deleted first, fails from every GroupInfo of a
+    ///    group seating them under yet another key. Only where it deleted the
+    ///    group already does it rejoin as in 3, a channel being made again
+    ///    instead. In any other case the host reads the key the group holds
+    ///    for them and compares it with the one pinned when the Commit was
+    ///    refused. Where [`MlsGroup::members`] holds them under another key
+    ///    than that one, the key to verify is the one it holds. Otherwise the
+    ///    host asks for a GroupInfo as for a rejoin, and reads it with
     ///    [`inspect_group_info`](Self::inspect_group_info), checking that it
     ///    is of the epoch the Commit makes, its `epoch` one past
     ///    [`MlsGroup::epoch`], and signed by a member other than the one the
