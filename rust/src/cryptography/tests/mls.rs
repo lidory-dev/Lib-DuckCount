@@ -4328,6 +4328,56 @@ mod tests {
     }
 
     #[test]
+    fn test_a_channel_update_refused_for_a_key_verified_since_is_taken_when_read_again() {
+        // Alice refuses Bob's update under another key she pinned for him,
+        // then pins the key the channel holds for him, as after verifying it:
+        // the channel, kept, takes the update read again and what follows it.
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+
+        let (alice_channel, bob_channel) = open_request(&alice, &bob);
+
+        alice.client.clear_identity_pin(bob.uuid.clone()).unwrap();
+        alice
+            .client
+            .pin_identity(
+                bob.uuid.clone(),
+                TestUser::new().client.signature_public_key(),
+            )
+            .unwrap();
+
+        let epoch = alice_channel.epoch().unwrap();
+        let update = bob_channel.update().unwrap();
+        accept(&bob_channel);
+
+        assert!(matches!(
+            alice_channel
+                .process_channel_message(update.clone())
+                .unwrap_err(),
+            MlsError::IdentityKeyMismatch(uuid) if uuid == bob.uuid
+        ));
+
+        let key = alice_channel
+            .members()
+            .unwrap()
+            .into_iter()
+            .find(|member| member.user_uuid == bob.uuid)
+            .unwrap()
+            .signature_key;
+
+        alice.client.clear_identity_pin(bob.uuid.clone()).unwrap();
+        alice.client.pin_identity(bob.uuid.clone(), key).unwrap();
+
+        assert!(matches!(
+            alice_channel.process_channel_message(update).unwrap(),
+            ProcessedMessage::Commit { committer_user_uuid, epoch: taken, removed_self: false }
+                if committer_user_uuid == Some(bob.uuid.clone()) && taken == epoch + 1
+        ));
+        assert!(channel_reads(&bob_channel, &alice_channel));
+        assert!(channel_reads(&alice_channel, &bob_channel));
+    }
+
+    #[test]
     fn test_a_contact_request_given_a_group_s_id_is_refused_and_the_group_still_joined() {
         // Carol, invited to Alice's group with Bob, reads its id, and sends Bob
         // a request of her own under it before he joins. Joined, it would leave

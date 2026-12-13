@@ -1488,17 +1488,17 @@ impl MlsClient {
     ///    pinned for them now instead, the user having verified it since,
     ///    through another group or channel they share with that member, or a
     ///    confirm here having stopped once it pinned it, needs no digits: the
-    ///    host deletes the group and rejoins it as in 3. Any other key read
-    ///    is the key to verify. Where no key can be read, there is nothing to
-    ///    verify, and the pin stays, as in 4, unless another key is pinned
-    ///    for them now than then. The host then rejoins as in 3 where it
-    ///    deleted the group already, a channel being made again instead, and
-    ///    otherwise reads the refused Commit again, which is taken where it
-    ///    holds them under the key pinned now and raises a fresh alert,
-    ///    recording that key, where it does not: no key having been read,
-    ///    only that read tells which, and a rejoin, the group deleted first,
-    ///    would fail from every GroupInfo of a group seating them under yet
-    ///    another key.
+    ///    host deletes the group and rejoins it, or keeps a channel, as in 3.
+    ///    Any other key read is the key to verify. Where no key can be read,
+    ///    there is nothing to verify, and the pin stays, as in 4, unless
+    ///    another key is pinned for them now than then. The host then rejoins
+    ///    as in 3 where it deleted the group already, a channel being made
+    ///    again instead, and otherwise reads the refused Commit again, which
+    ///    is taken where it holds them under the key pinned now and raises a
+    ///    fresh alert, recording that key, where it does not: no key having
+    ///    been read, only that read tells which, and a rejoin, the group
+    ///    deleted first, would fail from every GroupInfo of a group seating
+    ///    them under yet another key.
     /// 2. The user compares
     ///    [`safety_number_for_key`](Self::safety_number_for_key) for that key
     ///    with the safety number the member's device shows, see
@@ -1522,7 +1522,8 @@ impl MlsClient {
     ///    through for it: under the new pin, a GroupInfo signed under their
     ///    old key is refused with `MlsError::UntrustedGroupInfo`, and one
     ///    whose tree holds it with `MlsError::IdentityKeyMismatch`. A channel,
-    ///    which cannot be rejoined, is deleted and made again.
+    ///    which cannot be rejoined, is kept instead, and the refused update
+    ///    read again, which the key now pinned lets through.
     /// 4. If they do not, somebody stands between the two users. The pin
     ///    stays, and the user leaves the group. Its creator, who cannot leave
     ///    it, and whose device is still in the epoch the Commit is for,
