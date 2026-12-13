@@ -126,11 +126,20 @@
 //! update, and a member's rejoin. The one the server stored is the one every
 //! member applies, a Commit of their own still pending cleared as they apply
 //! it, and a rejoin that lost is deleted and made again, see above.
+//!
+//! A channel, a group shared with a single peer that the DuckCount API holds
+//! no group for, takes each member's update of their own leaf and no other
+//! Commit, see [`process_channel_message`](MlsGroup::process_channel_message).
+//! Its updates go to the peer as direct messages, through `POST /messages`,
+//! which keeps one Commit for each channel and epoch, read from its cleartext
+//! header as above, and answers a second with a 409 naming that epoch: two
+//! updates the peers build at once compete as Commits in a group do, the
+//! first the server stored winning.
 
 #[cfg(doc)]
 use lidory_crypto_core::mls::tree_bounds::{self, max_tree_message_len};
 use lidory_crypto_core::mls::{
-    commit_rule::CommitRule,
+    commit_rule::{CommitRule, SelfUpdateOnly},
     group,
     types::{
         AddMembersOutput, ApplicationMessage, InviteeKeyPackage, MemberInfo, ProcessedMessage,
@@ -617,8 +626,18 @@ impl MlsGroup {
     /// otherwise stand in for. A member who pinned another key for this user
     /// than their leaf holds refuses it with `MlsError::IdentityKeyMismatch`
     /// naming this user, as any Commit of theirs.
+    ///
+    /// In a channel, the peer takes it from either member, holding their leaf
+    /// likewise, as they read the channel with
+    /// [`process_channel_message`](Self::process_channel_message);
     /// [`read_application_message`](Self::read_application_message) refuses
-    /// it, so a host sends none in a channel.
+    /// it. The host sends it to the peer as a direct message through
+    /// `POST /messages`, which keeps one Commit for each channel and epoch:
+    /// answered with a 409, the peer's update having taken that epoch first,
+    /// the host clears this one and reads the peer's, see the module
+    /// documentation on concurrent commits. The server answers a resend of
+    /// the very Commit it stored as it answered the first, so the host keeps
+    /// the Commit's bytes until it has the server's answer.
     ///
     /// [`WelcomeInspection::from_last_resort`]: crate::cryptography::mls::types::WelcomeInspection::from_last_resort
     /// [`MlsClient::rejoin_group`]: crate::cryptography::mls::client::MlsClient::rejoin_group
@@ -719,8 +738,8 @@ impl MlsGroup {
     /// extensions or an Update, proposals no client of lidory-crypto-core
     /// builds, before mls-rs checks anything it carries: a ReInit would leave
     /// the group refusing every Commit after it, the removal of whoever sent
-    /// it included. A group whose members never change is read with
-    /// [`read_application_message`](Self::read_application_message) instead.
+    /// it included. A channel, whose members never change, is read with
+    /// [`process_channel_message`](Self::process_channel_message) instead.
     ///
     /// The members of a group the DuckCount API holds name its creator, who
     /// adds and removes members. A Commit from anybody else would add or
@@ -883,11 +902,96 @@ impl MlsGroup {
         )
     }
 
+    /// Processes one message of a channel, a group shared with a single peer
+    /// whose members never change, under lidory-crypto-core's
+    /// `SelfUpdateOnly` rule.
+    ///
+    /// An application message is read as
+    /// [`read_application_message`](Self::read_application_message) reads it.
+    /// A Commit is taken only as the peer's update of their own leaf, see
+    /// [`update`](Self::update), holding their leaf to the signature key it
+    /// had: any other Commit, an addition or a removal above all, a resync
+    /// from outside the channel, and every Proposal are refused before they
+    /// change anything, so the channel holds the two members its join checked
+    /// for good. Each member heals once their own update is taken, never by
+    /// their peer's, and sends one from time to time, and right after joining
+    /// from a last-resort key package, see
+    /// [`WelcomeInspection::from_last_resort`]. Read with
+    /// [`read_application_message`](Self::read_application_message) instead,
+    /// a channel never leaves the epoch it was joined at, and never heals.
+    ///
+    /// The DuckCount API holds no group for a channel: an update goes to the
+    /// peer as a direct message, through `POST /messages`, which keeps one
+    /// Commit for each channel and epoch and answers a second with a 409
+    /// naming the epoch. The member whose update the server stored applies it,
+    /// see [`apply_pending_commit`](Self::apply_pending_commit); the one whose
+    /// update it refused clears it, see
+    /// [`clear_pending_commit`](Self::clear_pending_commit), and reads their
+    /// peer's, which, taken, clears it all the same, see the module
+    /// documentation on concurrent commits. A Commit taken changes nobody:
+    /// the host goes on reading.
+    ///
+    /// Whatever else fails is refused as on
+    /// [`process_incoming_message`](Self::process_incoming_message). A refused
+    /// message stores nothing and leaves the channel as it was, a Commit of
+    /// this user's still pending included.
+    ///
+    /// [`WelcomeInspection::from_last_resort`]: crate::cryptography::mls::types::WelcomeInspection::from_last_resort
+    ///
+    /// # Warning
+    ///
+    /// Messages must be processed in the order the server returned them. Out
+    /// of order, the peer's update is refused and the channel left behind.
+    ///
+    /// # Arguments
+    ///
+    /// * `message` - The ciphertext the peer sent to the channel.
+    ///
+    /// # Returns
+    ///
+    /// * `Result<ProcessedMessage, MlsError>` - An `ApplicationMessage`, or a
+    ///   `Commit` naming the peer, with the epoch the channel is in once it is
+    ///   taken, and `removed_self` false; never a `Proposal` nor `Ignored`.
+    ///
+    /// # Errors
+    ///
+    /// * `MlsError::UnauthorizedChange` - If the message is a Commit other
+    ///   than a member's update of their own leaf, an update whose update path
+    ///   does not keep the leaf they had, a Commit from outside the channel,
+    ///   or a Proposal; or a Commit carrying a ReInit, a pre-shared key, a
+    ///   change to the group context's extensions or an Update, or leaving the
+    ///   channel's tree or group context past their bounds. Nothing is stored.
+    /// * `MlsError::InvalidMessage` - If the message is longer than
+    ///   [`MAX_MESSAGE_LEN`], cannot be parsed, or was not encrypted to the
+    ///   channel, and is not a Commit from outside it.
+    /// * `MlsError::GroupStateTooLarge` - If what the message did would grow
+    ///   the channel past the most a group may store, as on
+    ///   [`process_incoming_message`](Self::process_incoming_message).
+    /// * `MlsError::IdentityKeyMismatch` - If the message is the peer's update
+    ///   and their leaf holds another key than the one this user pinned for
+    ///   them, naming them. Nothing is stored.
+    /// * `MlsError::InvalidCredential` - If the sender's credential is
+    ///   malformed.
+    /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
+    /// * `MlsError::ProtocolFailed` - If the message belongs to another group,
+    ///   is for an epoch too old to still be retained, or fails
+    ///   authentication, or is a Commit carrying a proposal of a type some
+    ///   member does not support.
+    /// * `MlsError::StorageFailed` - If the sender's pin cannot be read, or the
+    ///   resulting state cannot be stored.
+    /// * `MlsError::StorageIntegrityFailed` - If the pin map or the identity
+    ///   record is missing or fails authentication, or the map was rolled
+    ///   back.
+    pub fn process_channel_message(&self, message: Vec<u8>) -> Result<ProcessedMessage, MlsError> {
+        self.0
+            .process_incoming_message_with_rule(message, Some(Box::new(SelfUpdateOnly)))
+    }
+
     /// Reads one application message, refusing anything else before it can
     /// change the group.
     ///
     /// For a group whose members are settled once it is created or joined,
-    /// such as one shared with a single peer. A member could otherwise commit
+    /// and that is never to heal, see below. A member could otherwise commit
     /// somebody else in behind the roster [`MlsClient::join_group`] checked, or
     /// leave a Proposal pending, which stops the group sending until somebody
     /// commits it.
@@ -895,7 +999,10 @@ impl MlsGroup {
     /// It refuses every Commit, a peer's update of their own leaf included, so
     /// a group read only so never leaves the epoch it was joined at, and never
     /// heals: a copy of either member's state reads it for good, see
-    /// [`update`](Self::update).
+    /// [`update`](Self::update). A channel, shared with a single peer, is read
+    /// with [`process_channel_message`](Self::process_channel_message)
+    /// instead, which takes each member's update and refuses everything else
+    /// this refuses.
     ///
     /// A message that would grow the group past the most a group may store is
     /// refused as well: mls-rs keeps a key for every generation its sender

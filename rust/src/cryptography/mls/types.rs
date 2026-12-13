@@ -49,16 +49,20 @@ pub struct WelcomeInspection {
     /// In a group the DuckCount API holds, a DuckCount host sends
     /// [`MlsGroup::update`] once joined, which its members take from any
     /// member where the server stored it with nobody departed, as
-    /// `POST /groups/{uuid}/commits/update` does, see [`CommitPolicy`]. A
-    /// channel is read with [`MlsGroup::read_application_message`], which
-    /// refuses every Commit, so it sends none there. Short of a Commit of this
-    /// user's own the server stores, that update or a removal of the
-    /// departed, only the key package's retirement bounds the exposure, see
-    /// [`MlsClient::generate_key_packages`]. The join says it again, in
-    /// [`GroupJoin::from_last_resort`], unless it fails once the group is
-    /// stored.
+    /// `POST /groups/{uuid}/commits/update` does, see [`CommitPolicy`]. In a
+    /// channel, it sends one too, as a direct message to the peer through
+    /// `POST /messages`, which keeps one Commit for each channel and epoch,
+    /// and the peer takes it, reading the channel with
+    /// [`MlsGroup::process_channel_message`]:
+    /// [`MlsGroup::read_application_message`] refuses every Commit.
+    /// Short of a Commit of this user's own the server stores, that update or
+    /// a removal of the departed, only the key package's retirement bounds the
+    /// exposure, see [`MlsClient::generate_key_packages`]. The join says it
+    /// again, in [`GroupJoin::from_last_resort`], unless it fails once the
+    /// group is stored.
     ///
     /// [`MlsGroup::update`]: crate::cryptography::mls::group::MlsGroup::update
+    /// [`MlsGroup::process_channel_message`]: crate::cryptography::mls::group::MlsGroup::process_channel_message
     /// [`MlsGroup::read_application_message`]: crate::cryptography::mls::group::MlsGroup::read_application_message
     /// [`MlsClient::generate_key_packages`]: crate::cryptography::mls::client::MlsClient::generate_key_packages
     /// [`GroupJoin::from_last_resort`]: lidory_crypto_core::mls::types::GroupJoin::from_last_resort

@@ -24,6 +24,7 @@ mod tests {
     use lidory_crypto_core::signatures::suite::{CIPHER_SUITE, crypto_provider};
     use mls_rs::client_builder::MlsConfig;
     use mls_rs::extension::ExtensionType;
+    use mls_rs::extension::built_in::RatchetTreeExt;
     use mls_rs::group::ContentType;
     use mls_rs::identity::SigningIdentity;
     use mls_rs::identity::basic::{BasicCredential, BasicIdentityProvider};
@@ -3412,6 +3413,231 @@ mod tests {
 
         // The answer, read by the requester, who pinned Bob when inviting him.
         assert!(reads_as_pinned(&bob_group, &alice_group));
+    }
+
+    /// Whether `reader` reads the application message `sender` sends now in
+    /// the channel they share.
+    fn channel_reads(sender: &MlsGroup, reader: &MlsGroup) -> bool {
+        let message = sender
+            .encrypt_application_message(b"read on".to_vec())
+            .unwrap();
+
+        reader
+            .process_channel_message(message)
+            .is_ok_and(|processed| {
+                matches!(processed, ProcessedMessage::ApplicationMessage { payload, .. }
+                    if payload == b"read on")
+            })
+    }
+
+    /// `user`'s resync of their own leaf in the group `member` holds, from the
+    /// GroupInfo `member` exports, under `user`'s signature key, as a plain
+    /// mls-rs client builds it: what [`MlsClient::rejoin_group`] builds for a
+    /// group the DuckCount API holds.
+    fn resync_of(user: &TestUser, member: &MlsGroup) -> Vec<u8> {
+        let group_info = MlsMessage::from_bytes(&member.rejoin_group_info().unwrap()).unwrap();
+
+        let own_index = group_info
+            .as_group_info()
+            .unwrap()
+            .extensions()
+            .get_as::<RatchetTreeExt>()
+            .unwrap()
+            .unwrap()
+            .tree_data
+            .roster()
+            .members_iter()
+            .find(|leaf| {
+                leaf.signing_identity
+                    .credential
+                    .as_basic()
+                    .unwrap()
+                    .identifier
+                    == user.uuid.as_bytes()
+            })
+            .unwrap()
+            .index;
+
+        let client = Client::builder()
+            .group_state_storage(InMemoryGroupStateStorage::new())
+            .identity_provider(BasicIdentityProvider)
+            .crypto_provider(crypto_provider())
+            .mls_rules(mls_rules())
+            .signing_identity(
+                SigningIdentity::new(
+                    BasicCredential::new(user.uuid.clone().into_bytes()).into_credential(),
+                    user.client.signature_public_key().into(),
+                ),
+                SignatureSecretKey::from(user.client.signature_private_key()),
+                CIPHER_SUITE,
+            )
+            .build();
+
+        let (_, commit) = client
+            .external_commit_builder()
+            .unwrap()
+            .with_removal(own_index)
+            .build(group_info)
+            .unwrap();
+
+        commit.to_bytes().unwrap()
+    }
+
+    #[test]
+    fn test_a_channel_takes_each_members_update_and_no_other_commit() {
+        // Alice and Bob share a channel, which takes each one's update of
+        // their own leaf, and refuses her addition of somebody, her removal of
+        // Bob, Bob's resync and any Proposal, storing nothing. A copy of Bob's
+        // state reads on through Alice's update, which heals her alone, and
+        // reads nothing once Bob's own is taken.
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+
+        let (alice_channel, bob_channel) = open_request(&alice, &bob);
+        bob_channel.pin_members(uuids(&[&alice])).unwrap();
+
+        let channel_id = bob_channel.mls_group_id().unwrap();
+        let bob_copy = copy_of(&bob);
+        let copy_channel = bob_copy.client.load_group(channel_id.clone()).unwrap();
+
+        let addition = alice_channel
+            .add_members(stranger_invitations(1), None)
+            .unwrap()
+            .commit;
+        alice_channel.clear_pending_commit().unwrap();
+
+        let removal = alice_channel
+            .remove_members(vec![bob.uuid.clone()])
+            .unwrap();
+        alice_channel.clear_pending_commit().unwrap();
+
+        let proposal = copy_of(&alice)
+            .client
+            .load_group(channel_id.clone())
+            .unwrap()
+            .propose_self_remove()
+            .unwrap();
+
+        let epoch = bob_channel.epoch().unwrap();
+        let before = bob.store.records();
+
+        for (attempt, refused) in [
+            ("an addition", addition),
+            ("a removal", removal),
+            ("a proposal", proposal),
+        ] {
+            assert!(
+                matches!(
+                    bob_channel.process_channel_message(refused).unwrap_err(),
+                    MlsError::UnauthorizedChange
+                ),
+                "{attempt} must be refused"
+            );
+        }
+
+        assert_eq!(bob.store.records(), before);
+        assert_eq!(bob_channel.epoch().unwrap(), epoch);
+
+        // Bob's resync, which a member holding to a commit policy takes, is
+        // refused too.
+        let resync = resync_of(&bob, &alice_channel);
+        let before = alice.store.records();
+
+        assert!(matches!(
+            alice_channel
+                .process_channel_message(resync.clone())
+                .unwrap_err(),
+            MlsError::UnauthorizedChange
+        ));
+        assert_eq!(alice.store.records(), before);
+
+        assert!(matches!(
+            copy_of(&alice)
+                .client
+                .load_group(channel_id.clone())
+                .unwrap()
+                .process_incoming_message(resync, created_by(&alice))
+                .unwrap(),
+            ProcessedMessage::Commit { committer_user_uuid, .. }
+                if committer_user_uuid == Some(bob.uuid.clone())
+        ));
+
+        // Alice's update, which reading application messages alone refuses.
+        let alices = alice_channel.update().unwrap();
+
+        assert!(matches!(
+            bob_channel
+                .read_application_message(alices.clone())
+                .unwrap_err(),
+            MlsError::InvalidMessage
+        ));
+
+        accept(&alice_channel);
+
+        for channel in [&bob_channel, &copy_channel] {
+            assert!(matches!(
+                channel.process_channel_message(alices.clone()).unwrap(),
+                ProcessedMessage::Commit { committer_user_uuid, epoch: taken, removed_self: false }
+                    if committer_user_uuid == Some(alice.uuid.clone()) && taken == epoch + 1
+            ));
+        }
+
+        assert!(channel_reads(&alice_channel, &bob_channel));
+        assert!(channel_reads(&alice_channel, &copy_channel));
+
+        // Bob's update.
+        let bobs = bob_channel.update().unwrap();
+
+        assert!(matches!(
+            alice_channel
+                .read_application_message(bobs.clone())
+                .unwrap_err(),
+            MlsError::InvalidMessage
+        ));
+        assert!(matches!(
+            alice_channel.process_channel_message(bobs.clone()).unwrap(),
+            ProcessedMessage::Commit { committer_user_uuid, epoch: taken, removed_self: false }
+                if committer_user_uuid == Some(bob.uuid.clone()) && taken == epoch + 2
+        ));
+
+        accept(&bob_channel);
+
+        assert_eq!(bob_channel.epoch().unwrap(), epoch + 2);
+        assert_eq!(member_uuids(&alice_channel), member_uuids(&bob_channel));
+        assert!(channel_reads(&alice_channel, &bob_channel));
+        assert!(channel_reads(&bob_channel, &alice_channel));
+
+        assert!(copy_channel.process_channel_message(bobs).is_err());
+        assert!(!channel_reads(&alice_channel, &copy_channel));
+    }
+
+    #[test]
+    fn test_a_channel_refuses_the_update_of_a_peer_pinned_under_another_key() {
+        // Alice pinned Bob as she invited him, then another key for him.
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+
+        let (alice_channel, bob_channel) = open_request(&alice, &bob);
+
+        alice.client.clear_identity_pin(bob.uuid.clone()).unwrap();
+        alice
+            .client
+            .pin_identity(
+                bob.uuid.clone(),
+                TestUser::new().client.signature_public_key(),
+            )
+            .unwrap();
+
+        let epoch = alice_channel.epoch().unwrap();
+        let update = bob_channel.update().unwrap();
+        let before = alice.store.records();
+
+        assert!(matches!(
+            alice_channel.process_channel_message(update).unwrap_err(),
+            MlsError::IdentityKeyMismatch(uuid) if uuid == bob.uuid
+        ));
+        assert_eq!(alice.store.records(), before);
+        assert_eq!(alice_channel.epoch().unwrap(), epoch);
     }
 
     #[test]
