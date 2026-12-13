@@ -16,10 +16,10 @@ mod tests {
     use lidory_crypto_core::mls::storage::sealed_record::SealingKey;
     use lidory_crypto_core::mls::storage::{MlsNamespace, MlsStore, MlsStoreError};
     use lidory_crypto_core::mls::types::{
-        GroupRejoin, InviteeKeyPackage, PinnedIdentity, ProcessedMessage,
+        GroupRejoin, InviteeKeyPackage, MemberInfo, PinnedIdentity, ProcessedMessage, VouchedMember,
     };
     use lidory_crypto_core::signatures::error::MlsError;
-    use lidory_crypto_core::signatures::fingerprint::safety_number;
+    use lidory_crypto_core::signatures::fingerprint::{fingerprint, safety_number};
     use lidory_crypto_core::signatures::sign_content::{self, labelled};
     use lidory_crypto_core::signatures::suite::{CIPHER_SUITE, crypto_provider};
     use mls_rs::client_builder::MlsConfig;
@@ -3184,6 +3184,315 @@ mod tests {
             alice.client.pinned_signature_key(bob.uuid.clone()).unwrap(),
             None
         );
+    }
+
+    /// Each of `members` as their UUID, fingerprint and signature key, in the
+    /// order of their leaves.
+    fn member_keys(members: Vec<MemberInfo>) -> Vec<(String, String, Vec<u8>)> {
+        members
+            .into_iter()
+            .map(|member| (member.user_uuid, member.fingerprint, member.signature_key))
+            .collect()
+    }
+
+    /// The signature key `members` hold for `user`.
+    fn key_of(members: Vec<MemberInfo>, user: &TestUser) -> Vec<u8> {
+        members
+            .into_iter()
+            .find(|member| member.user_uuid == user.uuid)
+            .unwrap()
+            .signature_key
+    }
+
+    #[test]
+    fn test_inspecting_a_group_info_reads_its_members_as_the_group_holds_them() {
+        // Carol, who holds the group, and Bob, signed back in with Alice
+        // pinned, each read the GroupInfo Alice exports, storing nothing.
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+        let carol = TestUser::new();
+
+        let group_uuid = new_group_uuid();
+        let groups = establish_group_as(&group_uuid, &alice, &[&bob, &carol]);
+        let alice_group = &groups[0];
+
+        let group_info = alice_group.rejoin_group_info().unwrap();
+        let bob_back = signed_back_in(&bob, &[&alice]);
+
+        for reader in [&carol, &bob_back] {
+            let before = reader.store.records();
+
+            let contents = reader
+                .client
+                .inspect_group_info(group_info.clone(), group_uuid.clone(), Vec::new())
+                .unwrap();
+
+            assert_eq!(contents.mls_group_id, alice_group.mls_group_id().unwrap());
+            assert_eq!(contents.epoch, alice_group.epoch().unwrap());
+            assert_eq!(contents.signer_user_uuid, alice.uuid);
+            assert!(contents.is_signer_pinned);
+            assert_eq!(
+                member_keys(contents.members),
+                member_keys(alice_group.members().unwrap())
+            );
+            assert_eq!(reader.store.records(), before);
+        }
+
+        // Each member's fingerprint is DuckCount's.
+        let bobs = carol
+            .client
+            .inspect_group_info(group_info.clone(), group_uuid.clone(), Vec::new())
+            .unwrap()
+            .members
+            .into_iter()
+            .find(|member| member.user_uuid == bob.uuid)
+            .unwrap();
+
+        assert_eq!(
+            bobs.fingerprint,
+            fingerprint(
+                FINGERPRINT_DOMAIN,
+                &bob.uuid,
+                &bob.client.signature_public_key()
+            )
+        );
+
+        // A stranger to the group reads it only once the host vouches for its
+        // signer, as unpinned.
+        let stranger = TestUser::new();
+
+        assert!(matches!(
+            stranger
+                .client
+                .inspect_group_info(group_info.clone(), group_uuid.clone(), Vec::new())
+                .unwrap_err(),
+            MlsError::UntrustedGroupInfo
+        ));
+
+        let vouched = stranger
+            .client
+            .inspect_group_info(
+                group_info.clone(),
+                group_uuid,
+                vec![VouchedMember {
+                    user_uuid: alice.uuid.clone(),
+                    signature_key: alice.client.signature_public_key(),
+                }],
+            )
+            .unwrap();
+
+        assert!(!vouched.is_signer_pinned);
+        assert_eq!(
+            member_keys(vouched.members),
+            member_keys(alice_group.members().unwrap())
+        );
+
+        // Nor is it read as another group's.
+        assert!(matches!(
+            carol
+                .client
+                .inspect_group_info(group_info, new_group_uuid(), Vec::new())
+                .unwrap_err(),
+            MlsError::UnexpectedGroupId
+        ));
+    }
+
+    #[test]
+    fn test_the_safety_number_for_the_key_a_group_holds_is_the_one_its_holder_shows() {
+        // Alice's device shows, under the key her group holds for Bob, the
+        // digits his shows, whatever she pinned for him: nothing, or another
+        // key, under which her safety number with him differs.
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+
+        let groups = establish_group(&alice, &[&bob]);
+        let group_key = key_of(groups[0].members().unwrap(), &bob);
+
+        alice.client.clear_identity_pin(bob.uuid.clone()).unwrap();
+
+        let for_group_key = alice
+            .client
+            .safety_number_for_key(bob.uuid.clone(), group_key.clone())
+            .unwrap();
+
+        assert_eq!(alice.client.safety_number(bob.uuid.clone()).unwrap(), None);
+        assert_eq!(
+            bob.client.safety_number(alice.uuid.clone()).unwrap(),
+            Some(for_group_key.clone())
+        );
+
+        let other_key = TestUser::new().client.signature_public_key();
+
+        alice
+            .client
+            .pin_identity(bob.uuid.clone(), other_key.clone())
+            .unwrap();
+
+        assert_eq!(
+            alice
+                .client
+                .safety_number_for_key(bob.uuid.clone(), group_key.clone())
+                .unwrap(),
+            for_group_key
+        );
+        assert_ne!(
+            alice.client.safety_number(bob.uuid.clone()).unwrap(),
+            Some(for_group_key)
+        );
+        assert_eq!(
+            alice.client.safety_number(bob.uuid.clone()).unwrap(),
+            Some(
+                alice
+                    .client
+                    .safety_number_for_key(bob.uuid.clone(), other_key)
+                    .unwrap()
+            )
+        );
+
+        assert!(matches!(
+            alice
+                .client
+                .safety_number_for_key(bob.uuid.replace('-', ""), group_key)
+                .unwrap_err(),
+            MlsError::InvalidCredential
+        ));
+    }
+
+    #[test]
+    fn test_a_key_change_alert_verified_is_settled_by_pinning_the_key_again_and_rejoining() {
+        // Alice, the creator, pinned another key for Bob than the one their
+        // group holds for him: she refuses his update, naming him, which
+        // Carol takes. Bob's device shows the safety number hers does under
+        // the group's key, so the key is his: she pins it again, deletes the
+        // group, and rejoins it from the GroupInfo Carol exports.
+        let alice = TestUser::new();
+        let bob = TestUser::new();
+        let carol = TestUser::new();
+
+        let group_uuid = new_group_uuid();
+        let groups = establish_group_as(&group_uuid, &alice, &[&bob, &carol]);
+        let (alice_group, bob_group, carol_group) = (&groups[0], &groups[1], &groups[2]);
+
+        alice.client.clear_identity_pin(bob.uuid.clone()).unwrap();
+        alice
+            .client
+            .pin_identity(
+                bob.uuid.clone(),
+                TestUser::new().client.signature_public_key(),
+            )
+            .unwrap();
+
+        let floor = alice_group.epoch().unwrap();
+        let update = bob_group.update().unwrap();
+
+        assert!(matches!(
+            alice_group
+                .process_incoming_message(update.clone(), created_by(&alice))
+                .unwrap_err(),
+            MlsError::IdentityKeyMismatch(uuid) if uuid == bob.uuid
+        ));
+        assert!(matches!(
+            carol_group
+                .process_incoming_message(update, created_by(&alice))
+                .unwrap(),
+            ProcessedMessage::Commit { committer_user_uuid, .. }
+                if committer_user_uuid == Some(bob.uuid.clone())
+        ));
+
+        accept(bob_group);
+
+        // The key Alice's group holds for Bob, which the GroupInfo Carol
+        // signs holds too.
+        let group_key = key_of(alice_group.members().unwrap(), &bob);
+        let group_info = carol_group.rejoin_group_info().unwrap();
+
+        let contents = alice
+            .client
+            .inspect_group_info(group_info.clone(), group_uuid.clone(), Vec::new())
+            .unwrap();
+
+        assert_eq!(contents.epoch, floor + 1);
+        assert_eq!(key_of(contents.members, &bob), group_key);
+
+        assert_eq!(
+            bob.client.safety_number(alice.uuid.clone()).unwrap(),
+            Some(
+                alice
+                    .client
+                    .safety_number_for_key(bob.uuid.clone(), group_key.clone())
+                    .unwrap()
+            )
+        );
+
+        let rejoin_from_carol = |user: &TestUser| {
+            user.client.rejoin_group(
+                group_info.clone(),
+                group_uuid.clone(),
+                floor + 1,
+                floor,
+                uuids(&[&bob, &carol]),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+
+        // Rejoined before the key is pinned again, the group is refused.
+        assert!(matches!(
+            rejoin_from_carol(&copy_of(&alice)).unwrap_err(),
+            MlsError::IdentityKeyMismatch(uuid) if uuid == bob.uuid
+        ));
+
+        alice.client.clear_identity_pin(bob.uuid.clone()).unwrap();
+        alice
+            .client
+            .pin_identity(bob.uuid.clone(), group_key)
+            .unwrap();
+
+        assert_eq!(
+            alice.client.safety_number(bob.uuid.clone()).unwrap(),
+            bob.client.safety_number(alice.uuid.clone()).unwrap()
+        );
+
+        alice
+            .client
+            .delete_group(alice_group.mls_group_id().unwrap())
+            .unwrap();
+
+        let rejoin = rejoin_from_carol(&alice).unwrap();
+
+        assert!(rejoin.is_signer_pinned);
+
+        for group in [carol_group, bob_group] {
+            assert!(matches!(
+                group
+                    .process_incoming_message(rejoin.commit.clone(), created_by(&alice))
+                    .unwrap(),
+                ProcessedMessage::Commit { committer_user_uuid, removed_self: false, .. }
+                    if committer_user_uuid == Some(alice.uuid.clone())
+            ));
+        }
+
+        let alice_group = alice.client.load_group(rejoin.mls_group_id).unwrap();
+
+        assert_eq!(alice_group.epoch().unwrap(), floor + 2);
+        assert_eq!(
+            alice_group.content_key(group_uuid.clone()).unwrap(),
+            carol_group.content_key(group_uuid).unwrap()
+        );
+
+        // Bob's messages are read as from a pinned sender again.
+        let message = bob_group
+            .encrypt_application_message(b"hello".to_vec())
+            .unwrap();
+
+        assert!(matches!(
+            alice_group
+                .process_incoming_message(message, created_by(&alice))
+                .unwrap(),
+            ProcessedMessage::ApplicationMessage { sender_user_uuid, is_sender_pinned: true, .. }
+                if sender_user_uuid == bob.uuid
+        ));
+        assert!(reads(&alice_group, carol_group, created_by(&alice)));
     }
 
     /// A round trip through DuckCount's groups of what a member joined

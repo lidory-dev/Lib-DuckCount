@@ -354,6 +354,11 @@ impl MlsGroup {
     /// host adds the key pinned to its copy of every pin, see
     /// [`MlsClient::pinned_signature_key`].
     ///
+    /// After a key-change alert, see [`MlsClient::clear_identity_pin`], the
+    /// host pins the key the user verified with [`MlsClient::pin_identity`]
+    /// instead: this would pin whatever key the tree holds by then, which may
+    /// not be that one.
+    ///
     /// [`MlsClient::join_group`]: crate::cryptography::mls::client::MlsClient::join_group
     /// [`MlsClient::create_group`]: crate::cryptography::mls::client::MlsClient::create_group
     ///
@@ -871,7 +876,13 @@ impl MlsGroup {
     ///   with nobody departed; or the committer of a Commit `policy` takes
     ///   holding their leaf, their update included, where this user pinned
     ///   another key for them than the one their leaf holds, naming them,
-    ///   which members without that pin take. Nothing is stored.
+    ///   which members without that pin take. Nothing is stored. It is a
+    ///   key-change alert: the group stays in this epoch until the user
+    ///   verifies the key the group holds for that member, among
+    ///   [`members`](Self::members) for a committer held to their leaf, read
+    ///   from a GroupInfo otherwise, and the host pins it in place of the
+    ///   key pinned, deletes the group and rejoins it, or leaves it, see
+    ///   [`MlsClient::clear_identity_pin`].
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
     /// * `MlsError::ProtocolFailed` - If the message belongs to another group, is
     ///   for an epoch too old to still be retained, or fails authentication,
@@ -969,7 +980,11 @@ impl MlsGroup {
     ///   [`process_incoming_message`](Self::process_incoming_message).
     /// * `MlsError::IdentityKeyMismatch` - If the message is the peer's update
     ///   and their leaf holds another key than the one this user pinned for
-    ///   them, naming them. Nothing is stored.
+    ///   them, naming them. Nothing is stored. It is a key-change alert: the
+    ///   channel stays in this epoch until the user verifies the key among
+    ///   [`members`](Self::members), and the host pins it in place of the key
+    ///   pinned, deletes the channel and makes another, or deletes it for
+    ///   good, see [`MlsClient::clear_identity_pin`].
     /// * `MlsError::InvalidCredential` - If the sender's credential is
     ///   malformed.
     /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.

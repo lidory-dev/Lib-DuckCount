@@ -10,15 +10,16 @@ use lidory_crypto_core::mls::invitation::validate_invitees;
 use lidory_crypto_core::mls::tree_bounds::{self, MAX_GROUP_CONTEXT_LEN, max_tree_message_len};
 use lidory_crypto_core::mls::{
     client,
+    identity::credential::credential_for,
     storage::MlsStore,
     types::{
-        GroupCreation, GroupJoin, GroupRejoin, InviteeKeyPackage, KeyPackageBundle, PinnedIdentity,
-        VouchedMember,
+        GroupCreation, GroupInfoContents, GroupJoin, GroupRejoin, InviteeKeyPackage,
+        KeyPackageBundle, PinnedIdentity, VouchedMember,
     },
 };
-use lidory_crypto_core::signatures::error::MlsError;
 #[cfg(doc)]
-use lidory_crypto_core::signatures::{fingerprint::safety_number, suite::CIPHER_SUITE};
+use lidory_crypto_core::signatures::suite::CIPHER_SUITE;
+use lidory_crypto_core::signatures::{error::MlsError, fingerprint::safety_number};
 
 #[cfg(doc)]
 use crate::cryptography::mls::config::LAST_RESORT_GRACE;
@@ -909,6 +910,96 @@ impl MlsClient {
         )
     }
 
+    /// Reads what a GroupInfo says of its group without rejoining it: the
+    /// group's id and epoch, who signed it and whether they are pinned, and
+    /// every member its tree holds, this user included, each with the
+    /// fingerprint and signature key their leaf holds.
+    ///
+    /// It is how the host reads the key a group holds for a member where the
+    /// group this device holds lacks it, for a key-change alert, see
+    /// [`clear_identity_pin`](Self::clear_identity_pin): a Commit refused with
+    /// `MlsError::IdentityKeyMismatch` that seats that member, or gives its
+    /// committer another key, leaves this device's tree without the key the
+    /// alert is about. The host asks for a GroupInfo as it does for a rejoin,
+    /// one another member exports, see [`MlsGroup::rejoin_group_info`], and the
+    /// user verifies the key read from it, with
+    /// [`safety_number_for_key`](Self::safety_number_for_key), before the host
+    /// trusts it.
+    ///
+    /// It runs every check [`rejoin_group`](Self::rejoin_group) runs on its
+    /// GroupInfo before it builds anything, but those tied to what a rejoin
+    /// expects: the GroupInfo may be of any epoch up to 2^32 - 1, hold
+    /// anybody, this user or not, and lack the key an external commit is
+    /// built with. Its signer is trusted as a rejoin trusts them, and its
+    /// signature checked: a GroupInfo signed by the member the alert is
+    /// about, whose leaf holds another key than their pin, is refused, and
+    /// the host takes one another member exported. Each member is read with
+    /// the key their leaf holds, checked neither against their pin nor
+    /// against `vouched_members`, which says whom the GroupInfo is taken from
+    /// and no more.
+    ///
+    /// Its signer vouches for who signed, not for when, nor for what, as on a
+    /// rejoin: the epoch need not be the group's latest, the members need not
+    /// be those the server lists, and the tree is read as its signer signed
+    /// it, hence the user's check of the key read from it.
+    ///
+    /// It stores nothing, deletes nothing and pins nobody, whether this device
+    /// holds the group or not.
+    ///
+    /// [`MlsGroup::rejoin_group_info`]: crate::cryptography::mls::group::MlsGroup::rejoin_group_info
+    ///
+    /// # Arguments
+    ///
+    /// * `group_info` - The GroupInfo a member exported, as the server served
+    ///   it.
+    /// * `expected_group_uuid` - The UUID the DuckCount API holds the group
+    ///   under, in canonical hyphenated lowercase form.
+    /// * `vouched_members` - The members the host recorded for this group, as
+    ///   on [`rejoin_group`](Self::rejoin_group).
+    ///
+    /// # Returns
+    ///
+    /// * `Result<GroupInfoContents, MlsError>` - The group's id and epoch, the
+    ///   GroupInfo's signer and whether they are pinned, and every member.
+    ///
+    /// # Errors
+    ///
+    /// * `MlsError::InvalidMessage` - If `group_info` is longer than
+    ///   [`max_tree_message_len`] allows for [`MAX_GROUP_MEMBERS`] members,
+    ///   cannot be parsed, is not a GroupInfo, is of another cipher suite than
+    ///   [`CIPHER_SUITE`], carries no ratchet tree, carries a tree past its
+    ///   bounds, see [`tree_bounds`], or a group context past
+    ///   [`MAX_GROUP_CONTEXT_LEN`], or is for an epoch past 2^32 - 1, which no
+    ///   real group reaches.
+    /// * `MlsError::UnexpectedGroupId` - If the group's id is not the one
+    ///   derived for `expected_group_uuid`.
+    /// * `MlsError::TooManyMembers` - If the tree holds more than
+    ///   [`MAX_GROUP_MEMBERS`] members, or spreads over more nodes than a
+    ///   group of that many does.
+    /// * `MlsError::UntrustedGroupInfo` - If the GroupInfo's signer is neither
+    ///   this user under their own signature key, nor a member under the key
+    ///   pinned for them, nor one no key is pinned for under the key
+    ///   `vouched_members` holds for them, or its signature does not hold.
+    ///   Another member's GroupInfo may be taken.
+    /// * `MlsError::InvalidCredential` - If a UUID in `vouched_members` is not
+    ///   in canonical form, or a member's credential is malformed.
+    /// * `MlsError::LockPoisoned` - If a previous MLS call panicked.
+    /// * `MlsError::ProtocolFailed` - If mls-rs cannot check the GroupInfo's
+    ///   signature otherwise.
+    /// * `MlsError::StorageFailed` - If the host storage fails.
+    /// * `MlsError::StorageIntegrityFailed` - If the pin map or the identity
+    ///   record is missing or fails authentication, or the map was rolled
+    ///   back.
+    pub fn inspect_group_info(
+        &self,
+        group_info: Vec<u8>,
+        expected_group_uuid: String,
+        vouched_members: Vec<VouchedMember>,
+    ) -> Result<GroupInfoContents, MlsError> {
+        self.0
+            .inspect_group_info(group_info, expected_group_uuid, vouched_members)
+    }
+
     /// Opens a group this user already belongs to.
     ///
     /// # Arguments
@@ -995,6 +1086,51 @@ impl MlsClient {
         self.0.safety_number(peer_user_uuid)
     }
 
+    /// The safety number of this user and another under `peer_signature_key`,
+    /// whatever key is pinned for them.
+    ///
+    /// For a key-change alert, see
+    /// [`clear_identity_pin`](Self::clear_identity_pin): `peer_signature_key`
+    /// is the key a group holds for the peer, read from
+    /// [`MlsGroup::members`] or [`inspect_group_info`](Self::inspect_group_info),
+    /// and the digits match those the peer's device shows, see
+    /// [`safety_number`](Self::safety_number), only if that key is theirs.
+    /// Anywhere else, the safety number to show is the one
+    /// [`safety_number`](Self::safety_number) makes from the pin.
+    ///
+    /// [`MlsGroup::members`]: crate::cryptography::mls::group::MlsGroup::members
+    ///
+    /// # Arguments
+    ///
+    /// * `peer_user_uuid` - The other user's UUID, in canonical hyphenated
+    ///   lowercase form.
+    /// * `peer_signature_key` - The signature public key to render for them.
+    ///
+    /// # Returns
+    ///
+    /// * `Result<String, MlsError>` - The safety number.
+    ///
+    /// # Errors
+    ///
+    /// * `MlsError::InvalidCredential` - If `peer_user_uuid` is not a canonical
+    ///   UUID.
+    pub fn safety_number_for_key(
+        &self,
+        peer_user_uuid: String,
+        peer_signature_key: Vec<u8>,
+    ) -> Result<String, MlsError> {
+        // Only for the core's check of a canonical UUID.
+        credential_for(&peer_user_uuid)?;
+
+        Ok(safety_number(
+            DUCKCOUNT_MLS.fingerprint_domain,
+            &self.0.user_uuid(),
+            &self.0.signature_public_key(),
+            &peer_user_uuid,
+            &peer_signature_key,
+        ))
+    }
+
     /// The signature key pinned for another user, if they have been seen.
     ///
     /// Pins live in the host's store, which on a device is the app's database,
@@ -1073,6 +1209,10 @@ impl MlsClient {
     /// overwrites: a restored pin disagreeing with one this client already
     /// holds is the same event pinning exists to report, and the fact that
     /// one of the two came from a backup makes it no less worth reporting.
+    ///
+    /// It is also how the host pins a member's key again after a key-change
+    /// alert, the key the user verified, once the pin it replaces is cleared,
+    /// see [`clear_identity_pin`](Self::clear_identity_pin).
     ///
     /// Pins change under a lock one process holds: a host opening the client
     /// in a second process, an app extension say, does so only once the first
@@ -1302,6 +1442,48 @@ impl MlsClient {
     ///
     /// Pins change under a lock one process holds, see
     /// [`pin_identity`](Self::pin_identity).
+    ///
+    /// # Key-change alerts
+    ///
+    /// A Commit refused with `MlsError::IdentityKeyMismatch`, see
+    /// [`MlsGroup::process_incoming_message`] and
+    /// [`MlsGroup::process_channel_message`], is a key-change alert naming a
+    /// member whose key in the group is not the one pinned for them: either
+    /// their key changed, or somebody passed a key of their own off as
+    /// theirs. The Commit stored nothing, and the group stays in the epoch
+    /// before it, which the members without that pin have moved past, until
+    /// the user settles it with that member, out of band:
+    ///
+    /// 1. The host reads the key the group holds for them: from
+    ///    [`MlsGroup::members`] where this device's tree holds it, as it holds
+    ///    the key of a committer held to their leaf, or else, for a member the
+    ///    Commit seats or a committer it gives another key, from a GroupInfo
+    ///    another member signed, with
+    ///    [`inspect_group_info`](Self::inspect_group_info).
+    /// 2. The user compares
+    ///    [`safety_number_for_key`](Self::safety_number_for_key) for that key
+    ///    with the safety number the member's device shows, see
+    ///    [`safety_number`](Self::safety_number).
+    /// 3. If the digits match, the key is theirs. The host clears their pin
+    ///    with this, pins that key with [`pin_identity`](Self::pin_identity),
+    ///    its copy of every pin following both, see
+    ///    [`pinned_signature_key`](Self::pinned_signature_key), then deletes
+    ///    the group, see [`delete_group`](Self::delete_group), and rejoins it,
+    ///    see [`rejoin_group`](Self::rejoin_group), in that order: the rejoin
+    ///    holds every leaf to the pins, and is confirmed only by members
+    ///    pinned before it. A channel, which cannot be rejoined, is deleted
+    ///    and made again.
+    /// 4. If they do not, somebody stands between the two users. The pin
+    ///    stays, and the user leaves the group; its creator, who cannot leave
+    ///    it, removes that member instead. A channel is deleted.
+    ///
+    /// A pin holds across every group: once it holds the new key, a group
+    /// whose tree still holds the one cleared raises the same alert at that
+    /// member's next Commit there.
+    ///
+    /// [`MlsGroup::process_incoming_message`]: crate::cryptography::mls::group::MlsGroup::process_incoming_message
+    /// [`MlsGroup::process_channel_message`]: crate::cryptography::mls::group::MlsGroup::process_channel_message
+    /// [`MlsGroup::members`]: crate::cryptography::mls::group::MlsGroup::members
     ///
     /// # Arguments
     ///
