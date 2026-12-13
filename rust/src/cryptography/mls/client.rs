@@ -1466,10 +1466,12 @@ impl MlsClient {
     /// member, so no tree or GroupInfo holds that key: there is no new key
     /// to read for them.
     ///
-    /// 1. The host reads the key the group holds for them. Where
-    ///    [`MlsGroup::members`] holds them under another key than the one
-    ///    pinned, it is that one. Otherwise the host asks for a GroupInfo as
-    ///    for a rejoin, and reads it with
+    /// 1. The host reads the key the group holds for them, and compares it
+    ///    with the key that was pinned for them when the Commit was refused,
+    ///    which it records with the alert. Where [`MlsGroup::members`] holds
+    ///    them under another key than that one, the key to verify is the one
+    ///    it holds. Otherwise the host asks for a GroupInfo as for a rejoin,
+    ///    and reads it with
     ///    [`inspect_group_info`](Self::inspect_group_info), checking that it
     ///    is of the epoch the Commit makes, its `epoch` one past
     ///    [`MlsGroup::epoch`], and signed by a member other than the one the
@@ -1482,8 +1484,14 @@ impl MlsClient {
     ///    not shown. Where none so checked can be had, the group having moved
     ///    past that epoch, whose GroupInfos the server then drops, or nobody
     ///    having taken the Commit, as nobody takes one giving its committer
-    ///    another key, or where it holds them under the key pinned, there is
-    ///    nothing to verify, and the pin stays, as in 4.
+    ///    another key, or where it holds them under the key pinned when the
+    ///    Commit was refused, there is nothing to verify, and the pin stays,
+    ///    as in 4. Where the key found is the one pinned for them now but not
+    ///    then, the user having verified it since, through another group or
+    ///    channel they share with that member, there is nothing left to
+    ///    verify either: the host reads the refused Commit again, which now
+    ///    passes the pin, or rejoins as in 3, as it must where it deleted the
+    ///    group already.
     /// 2. The user compares
     ///    [`safety_number_for_key`](Self::safety_number_for_key) for that key
     ///    with the safety number the member's device shows, see
